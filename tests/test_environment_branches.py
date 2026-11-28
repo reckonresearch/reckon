@@ -24,6 +24,7 @@ KNOWN_FALLBACKS = {
     ("bench/microbench.py", "torch"): "test_environment_branches.py, skip path",
     ("bench/microbench.py", "torch_xla"): "no accelerator in CI, skip path tested below",
     ("bench/microbench.py", "torch_neuronx"): "no accelerator in CI, skip path tested below",
+    ("berth/audit_writer.py", "anthropic"): "test_audit.py, missing-extra tests",
 }
 
 

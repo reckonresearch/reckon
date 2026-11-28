@@ -1,0 +1,577 @@
+"""berth audit: a one-page note on one measured cell, checkable line by line.
+
+Three parts. The extractor reads one cell file and its manifest entry and
+builds a facts table: every figure the note may use, already rounded, with
+the file and line numbers it came from. The validator takes a note and the
+table and rejects the note unless every figure in it is a cited table entry
+written exactly as the table writes it. The renderer turns a validated note
+into Markdown whose citations link to their source lines.
+
+The model that writes the prose lives in berth.audit_writer, behind the
+`audit` extra. Nothing here calls a model or the network, and nothing here
+imports anything outside the standard library. The table describes measured
+records only: it reads no estimate, no calibration and no fitted parameter.
+"""
+
+import json
+import os
+import re
+import statistics
+import unicodedata
+from dataclasses import dataclass
+from decimal import ROUND_HALF_EVEN, Decimal
+from pathlib import Path
+
+# Exit codes for `berth audit`. Argparse already owns 2 for a usage error.
+EXIT_OK = 0
+EXIT_REJECTED = 1
+EXIT_USAGE = 2
+EXIT_NO_EXTRA = 3
+EXIT_NO_KEY = 4
+EXIT_MODEL = 5
+
+HEADINGS = ("What the run shows", "What the run does not show", "Where this stops")
+UNVERIFIED = "Unverified"
+MAX_WORDS = 300
+
+# The default corpus, for a cell given by name. A path given on the command
+# line is resolved against its own directory instead.
+_REPO = Path(__file__).resolve().parent.parent
+DEFAULT_MEASURED = Path("data") / "measured"
+
+# Spelled-out numbers. The task's rule is about digits, but "sixty records" or
+# "twice as fast" is a figure the table did not supply, and a rule that only
+# looks at digits lets it through. Kept to words that are figures in every
+# reading; ordinals are left out because "second" is also a unit.
+_NUMBER_WORDS = (
+    "zero one two three four five six seven eight nine ten eleven twelve "
+    "thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty "
+    "thirty forty fifty sixty seventy eighty ninety hundred hundreds thousand "
+    "thousands million millions billion dozen dozens half halves twice double "
+    "doubled triple tripled quadruple percent percentage"
+).split()
+_NUMBER_WORD_RE = re.compile(r"\b(" + "|".join(_NUMBER_WORDS) + r")\b", re.IGNORECASE)
+
+_CITE_RE = re.compile(r"\[([^\[\]\n]*)\]")
+_HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$")
+_HEADER_START = "<!-- berth-audit:header"
+_HEADER_END = "<!-- /berth-audit:header -->"
+
+
+class AuditError(Exception):
+    """A cell that cannot be resolved or a corpus that contradicts itself."""
+
+
+# --------------------------------------------------------------------------
+# Part 1. Extractor
+# --------------------------------------------------------------------------
+
+
+def sig3(x):
+    """Round to three significant figures and write without an exponent.
+
+    Rounds the exact binary value half to even, which is what "%.3g" does, so
+    an independent check written with the format operator agrees with it.
+    """
+    d = Decimal(float(x))
+    if d == 0:
+        return "0"
+    exp = d.adjusted()
+    r = d.quantize(Decimal(1).scaleb(exp - 2), rounding=ROUND_HALF_EVEN)
+    if r.adjusted() > exp:  # 9.996 rounds up to 10.0, one more digit than asked
+        r = d.quantize(Decimal(1).scaleb(exp - 1), rounding=ROUND_HALF_EVEN)
+    return format(r, "f")
+
+
+def _manifest_path_for(cell_path):
+    return cell_path.parent / "manifest.json"
+
+
+def resolve_cell(cell, measured_dir=None):
+    """A path to a cell file, or a cell name looked up in manifest.json.
+
+    Returns (cell_path, manifest_path, manifest_entry).
+    """
+    p = Path(cell)
+    if p.exists() or len(p.parts) > 1:
+        if not p.is_file():
+            raise AuditError(f"no cell file at {p}")
+        manifest = _manifest_path_for(p)
+        name = p.name
+    else:
+        candidates = ([Path(measured_dir)] if measured_dir else
+                      [DEFAULT_MEASURED, _REPO / DEFAULT_MEASURED])
+        manifest = next((c / "manifest.json" for c in candidates
+                         if (c / "manifest.json").is_file()), None)
+        if manifest is None:
+            raise AuditError(
+                f"no manifest.json under {', '.join(str(c) for c in candidates)}")
+        name = cell if cell.endswith(".jsonl") else f"{cell}.jsonl"
+        p = None
+    if not manifest.is_file():
+        raise AuditError(f"no manifest.json beside {p}")
+    entries = json.loads(manifest.read_text())
+    matches = [e for e in entries if Path(e["file"]).name == name]
+    if not matches:
+        known = ", ".join(Path(e["file"]).stem for e in entries)
+        raise AuditError(f"no manifest entry for {name}. known cells: {known}")
+    entry = matches[0]
+    if p is None:
+        p = manifest.parent / name
+        if not p.is_file():
+            raise AuditError(f"manifest names {entry['file']} but {p} does not exist")
+    return p, manifest, entry
+
+
+def _manifest_lines(manifest_text, file_value, key):
+    """Line numbers (1-based) of `key` inside the entry for `file_value`."""
+    lines = manifest_text.splitlines()
+    anchor = f'"file": {json.dumps(file_value)}'
+    start = next((i for i, ln in enumerate(lines) if anchor in ln), None)
+    if start is None:
+        raise AuditError(f"manifest entry for {file_value} not found by line")
+    # The entry runs to the next "file" key or the end of the file.
+    end = next((i for i in range(start + 1, len(lines)) if '"file":' in lines[i]),
+               len(lines))
+    for i in range(start, end):
+        if lines[i].lstrip().startswith(f'"{key}":'):
+            j = i
+            if lines[i].rstrip().endswith("["):
+                while j < end and not lines[j].strip().startswith("]"):
+                    j += 1
+            return list(range(i + 1, j + 2))
+    raise AuditError(f"manifest entry for {file_value} has no {key}")
+
+
+def _fact(id_, kind, display, unit, file, lines, provenance, what):
+    return {"id": id_, "kind": kind, "display": display, "unit": unit,
+            "file": file, "lines": lines, "provenance": provenance, "what": what}
+
+
+def _one(records, key, cell_file):
+    values = {r[key] for r in records}
+    if len(values) != 1:
+        raise AuditError(f"{cell_file}: {key} is not uniform: {sorted(map(str, values))}")
+    return values.pop()
+
+
+def extract(cell, measured_dir=None):
+    """Build the facts table for one cell. Deterministic: same input, same bytes."""
+    cell_path, manifest_path, entry = resolve_cell(cell, measured_dir)
+    cell_file = entry["file"]
+    manifest_file = str(Path(cell_file).parent / "manifest.json")
+    raw_lines = cell_path.read_text().splitlines()
+    records = []  # (line_number, record)
+    for i, ln in enumerate(raw_lines, start=1):
+        if ln.strip():
+            records.append((i, json.loads(ln)))
+    if not records:
+        raise AuditError(f"{cell_file} holds no records")
+    recs = [r for _, r in records]
+    every = [i for i, _ in records]
+
+    source = _one(recs, "source", cell_file)
+    silicon_prov = _one(recs, "silicon_provenance", cell_file)
+    silicon = _one(recs, "silicon", cell_file)
+    model = _one(recs, "model_name", cell_file)
+    schema = _one(recs, "schema", cell_file)
+    # The manifest and the records must agree before either is quoted.
+    for k_rec, k_man, v in (("source", "source", source),
+                            ("silicon_provenance", "silicon_provenance", silicon_prov),
+                            ("silicon", "silicon", silicon), ("model_name", "model", model),
+                            ("schema", "schema_out", schema)):
+        if entry.get(k_man) != v:
+            raise AuditError(f"{cell_file}: record {k_rec}={v!r} but manifest "
+                             f"{k_man}={entry.get(k_man)!r}")
+    if entry.get("n") != len(recs):
+        raise AuditError(f"{cell_file}: {len(recs)} records but manifest n={entry.get('n')}")
+
+    facts = []
+    facts.append(_fact("record_count", "record", f"{len(recs)} records", "records",
+                       cell_file, every, source, "number of records in the cell file"))
+    facts.append(_fact("schema", "record", f"schema {schema}", "", cell_file, every,
+                       source, "record schema number"))
+    batches = sorted({r["batch"] for r in recs})
+    prompts = sorted({r["avg_prompt_tokens"] for r in recs})
+    outputs = sorted({r["avg_output_tokens"] for r in recs})
+    facts.append(_fact("batch_sizes", "record", ", ".join(map(str, batches)), "",
+                       cell_file, every, source, "distinct batch sizes"))
+    facts.append(_fact("prompt_tokens", "record", ", ".join(map(str, prompts)) + " tokens",
+                       "tokens", cell_file, every, source,
+                       "distinct avg_prompt_tokens values"))
+    facts.append(_fact("output_tokens", "record", ", ".join(map(str, outputs)) + " tokens",
+                       "tokens", cell_file, every, source,
+                       "distinct avg_output_tokens values"))
+
+    groups = {}
+    for i, r in records:
+        groups.setdefault((r["batch"], r["avg_prompt_tokens"], r["avg_output_tokens"]),
+                          []).append((i, r))
+    required_medians = []
+    for (b, p, o) in sorted(groups):
+        rows = groups[(b, p, o)]
+        lines = [i for i, _ in rows]
+        suffix = f"b{b}_p{p}_o{o}"
+        desc = f"batch {b}, {p} prompt tokens, {o} output tokens"
+        facts.append(_fact(f"config_{suffix}", "record", desc, "", cell_file, lines,
+                           source, f"one configuration, {len(rows)} records"))
+        for metric, key in (("ttft", "measured_ttft_ms"), ("tpot", "measured_tpot_ms")):
+            vals = [r[key] for _, r in rows]
+            for stat, fn in (("median", statistics.median), ("min", min), ("max", max)):
+                fid = f"{metric}_{stat}_{suffix}"
+                facts.append(_fact(fid, "derived", f"{sig3(fn(vals))} ms", "ms", cell_file,
+                                   lines, source,
+                                   f"{stat} of {key} over the records at {desc}"))
+            required_medians.append((metric, f"{metric}_median_{suffix}"))
+
+    manifest_text = manifest_path.read_text()
+    precision = "; ".join(entry["precision"])
+    facts += [
+        _fact("label_source", "label", source, "", cell_file, every, source,
+              "the source field on every record"),
+        _fact("label_silicon", "label", silicon, "", cell_file, every, silicon_prov,
+              "the silicon field on every record"),
+        _fact("label_model", "label", model, "", cell_file, every, source,
+              "the model_name field on every record"),
+        _fact("label_silicon_provenance", "label", silicon_prov, "", cell_file, every,
+              silicon_prov, "how the silicon identity was established"),
+        _fact("label_precision", "label", precision, "", manifest_file,
+              _manifest_lines(manifest_text, cell_file, "precision"), "manifest",
+              "numeric precision as the manifest states it"),
+        _fact("label_raw_md5", "label", entry["raw_md5"], "", manifest_file,
+              _manifest_lines(manifest_text, cell_file, "raw_md5"), "manifest",
+              "md5 of the source file before migration to this schema"),
+    ]
+
+    absent = []
+    if all(r.get("power_w") is None for r in recs):
+        absent.append(("absent_power", "power draw was not recorded",
+                       "power_w is null on every record"))
+    absent.append(("absent_quality", "output quality was not recorded",
+                   "no field in the records holds output quality"))
+    absent.append(("absent_per_request", "per-request timing was not recorded",
+                   "each record holds aggregate timings, not a per-request distribution"))
+    if silicon_prov != "captured":
+        absent.append(("absent_device_identity",
+                       "device identity was not captured on the machine",
+                       f"silicon_provenance is {silicon_prov}, not captured"))
+    if any("assumed" in p for p in entry["precision"]):
+        absent.append(("absent_precision", "precision was not recorded by the run",
+                       "the manifest marks the precision as assumed"))
+    for fid, display, what in absent:
+        facts.append(_fact(fid, "absent", display, "", cell_file, every, "", what))
+
+    # Configurations in numeric order, TTFT before TPOT, so a note that walks
+    # the list reads batch 1 before batch 16.
+    required = ([fid for fid, _, _ in absent]
+                + [fid for m, fid in required_medians if m == "ttft"]
+                + [fid for m, fid in required_medians if m == "tpot"])
+    return {
+        "cell": Path(cell_file).stem,
+        "file": cell_file,
+        "manifest": manifest_file,
+        "raw_md5": entry["raw_md5"],
+        "facts": facts,
+        "required": required,
+    }
+
+
+def dumps(table):
+    """The canonical serialization. Two runs on one cell give the same bytes."""
+    return json.dumps(table, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+# --------------------------------------------------------------------------
+# Part 3. Validator
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Problem:
+    line: int     # 1-based; 0 when the problem is an absence, not a token
+    col: int      # 1-based; 0 likewise
+    token: str
+    reason: str
+
+    def __str__(self):
+        where = f"{self.line}:{self.col}" if self.line else "note"
+        return f"{where}: {self.token!r}: {self.reason}"
+
+
+def _has_numeral(s):
+    return any(ch.isnumeric() for ch in s)
+
+
+def _is_numeral(ch):
+    # isnumeric covers ASCII digits plus fractions, superscripts, full-width
+    # and other scripts, so none of them is a way around the rule.
+    return ch.isnumeric() or unicodedata.category(ch) == "Nd"
+
+
+def _pos(text, offset):
+    line = text.count("\n", 0, offset) + 1
+    col = offset - (text.rfind("\n", 0, offset) + 1) + 1
+    return line, col
+
+
+def _sections(note):
+    """Headings in order, as (title, start_offset_of_heading, body_start)."""
+    out = []
+    offset = 0
+    for ln in note.splitlines(keepends=True):
+        m = _HEADING_RE.match(ln.rstrip("\r\n"))
+        if m:
+            out.append((m.group(1).strip(), offset, offset + len(ln)))
+        offset += len(ln)
+    return out
+
+
+def citations(note, table):
+    """Every bracketed citation that names a fact: (id, start, end)."""
+    ids = {f["id"] for f in table["facts"]}
+    return [(m.group(1), m.start(), m.end()) for m in _CITE_RE.finditer(note)
+            if m.group(1) in ids]
+
+
+def validate(note, table):
+    """Return the list of problems. An empty list means the note is accepted.
+
+    Never repairs anything. A note either holds only figures the table
+    supplies, cited and written as the table writes them, or it is rejected.
+    """
+    facts = {f["id"]: f for f in table["facts"]}
+    problems = []
+    covered = [False] * len(note)
+
+    def cover(a, b):
+        for k in range(a, b):
+            covered[k] = True
+
+    # Citations. A figure fact must be written exactly as its display string,
+    # then at most one space, then the bracketed id.
+    cited = []  # (id, start)
+    for m in _CITE_RE.finditer(note):
+        fid = m.group(1)
+        cover(m.start(), m.end())
+        if fid not in facts:
+            problems.append(Problem(*_pos(note, m.start()), m.group(0),
+                                    "not a fact id in the table"))
+            continue
+        cited.append((fid, m.start()))
+        display = facts[fid]["display"]
+        before = note[:m.start()]
+        gap = 1 if before.endswith(" ") else 0
+        start = m.start() - gap - len(display)
+        ok = (start >= 0 and note[start:m.start() - gap] == display
+              and (start == 0 or not (note[start - 1].isalnum()
+                                      or note[start - 1] in ".,-_+")))
+        if ok:
+            cover(start, m.end())
+        elif _has_numeral(display):
+            # Show what the note wrote in front of the id, up to the last
+            # space-separated stretch the length of the display.
+            shown = before[-(len(display) + gap):] if before else ""
+            problems.append(Problem(
+                *_pos(note, max(start, 0)), shown + m.group(0),
+                f"figure does not match {fid}, whose display is {display!r}"))
+
+    # Any numeral outside a cited value or a bracketed id.
+    i = 0
+    while i < len(note):
+        if _is_numeral(note[i]):
+            j = i
+            while j < len(note) and (_is_numeral(note[j]) or
+                                     (note[j] in ".," and j + 1 < len(note)
+                                      and _is_numeral(note[j + 1]))):
+                j += 1
+            if not all(covered[i:j]):
+                problems.append(Problem(*_pos(note, i), note[i:j],
+                                        "figure not supplied by a cited fact"))
+            i = j
+        else:
+            i += 1
+
+    for m in _NUMBER_WORD_RE.finditer(note):
+        if not all(covered[m.start():m.end()]):
+            problems.append(Problem(*_pos(note, m.start()), m.group(0),
+                                    "number written as a word; use a cited display string"))
+
+    # Headings: the three required, in order, once each; Unverified optional
+    # and last; nothing else.
+    secs = _sections(note)
+    titles = [t for t, _, _ in secs]
+    for t, off, _ in secs:
+        if t not in HEADINGS and t != UNVERIFIED:
+            problems.append(Problem(*_pos(note, off), t, "heading not allowed in a note"))
+    for t in HEADINGS + (UNVERIFIED,):
+        if titles.count(t) > 1:
+            problems.append(Problem(0, 0, t, "heading appears more than once"))
+    present = [t for t in titles if t in HEADINGS]
+    if present != list(HEADINGS):
+        missing = [t for t in HEADINGS if t not in titles]
+        problems.append(Problem(0, 0, " / ".join(present) or "(none)",
+                                f"required headings must appear in order: "
+                                f"{' / '.join(HEADINGS)}"
+                                + (f"; missing {', '.join(missing)}" if missing else "")))
+    if UNVERIFIED in titles and titles[-1] != UNVERIFIED:
+        problems.append(Problem(0, 0, UNVERIFIED, "Unverified must be the last section"))
+    if secs and note[:secs[0][1]].strip():
+        problems.append(Problem(1, 1, note[:secs[0][1]].strip()[:40],
+                                "text before the first heading"))
+
+    def span(title):
+        for k, (t, _, body) in enumerate(secs):
+            if t == title:
+                end = secs[k + 1][1] if k + 1 < len(secs) else len(note)
+                return body, end
+        return None
+
+    cited_ids = {fid for fid, _ in cited}
+    for fid in table["required"]:
+        if fid not in cited_ids:
+            problems.append(Problem(0, 0, fid, "required fact is not cited"))
+
+    dns = span(HEADINGS[1])
+    for f in table["facts"]:
+        if f["kind"] != "absent":
+            continue
+        inside = dns and any(fid == f["id"] and dns[0] <= at < dns[1] for fid, at in cited)
+        if not inside:
+            problems.append(Problem(0, 0, f["id"],
+                                    f"absent fact must be cited under {HEADINGS[1]}"))
+
+    unv = span(UNVERIFIED)
+    if unv:
+        k = unv[0]
+        while k < unv[1]:
+            if _is_numeral(note[k]):
+                j = k
+                while j < unv[1] and _is_numeral(note[j]):
+                    j += 1
+                problems.append(Problem(*_pos(note, k), note[k:j],
+                                        "Unverified must contain no digits"))
+                k = j
+            else:
+                k += 1
+
+    words = word_count(note)
+    if words > MAX_WORDS:
+        problems.append(Problem(0, 0, f"{words} words", f"body exceeds {MAX_WORDS} words"))
+
+    problems.sort(key=lambda p: (p.line == 0, p.line, p.col, p.reason))
+    return problems
+
+
+def word_count(note):
+    """Whitespace-separated words, headings included, citation brackets not.
+
+    A bracketed id is a reference rather than prose, and counting it would
+    spend a third of the budget on the identifiers the note is required to
+    carry. Markdown markers with no letter or digit (#, -, *) are not words.
+    """
+    stripped = _CITE_RE.sub(" ", note)
+    return sum(1 for w in stripped.split() if any(ch.isalnum() for ch in w))
+
+
+# --------------------------------------------------------------------------
+# Rendering
+# --------------------------------------------------------------------------
+
+
+def _link(fact, repo_root, out_dir):
+    target = Path(fact["file"])
+    if out_dir is not None:
+        rel = os.path.relpath(Path(repo_root) / target, Path(out_dir))
+        target = Path(rel)
+    return f"{target.as_posix()}#L{fact['lines'][0]}"
+
+
+def render(note, table, *, model, generated, repo_root=None, out_dir=None):
+    """Markdown for a validated note: header block, linked citations.
+
+    The header is written here, not by the model. Each citation becomes a
+    link to its source file and first line, and each figure carries the
+    provenance label of the fact it came from.
+    """
+    facts = {f["id"]: f for f in table["facts"]}
+    repo_root = repo_root or _REPO
+
+    def sub(m):
+        fid = m.group(1)
+        if fid not in facts:
+            return m.group(0)
+        f = facts[fid]
+        out = f"[{fid}]({_link(f, repo_root, out_dir)})"
+        if f["provenance"]:
+            out += f" ({f['provenance']})"
+        return out
+
+    body = _CITE_RE.sub(sub, note.strip()) + "\n"
+    header = "\n".join([
+        f"{_HEADER_START} written by berth, not by the model -->",
+        f"# Audit note: {table['cell']}",
+        "",
+        "| | |",
+        "| --- | --- |",
+        f"| cell | `{table['cell']}` |",
+        f"| file | `{table['file']}` |",
+        f"| raw_md5 | `{table['raw_md5']}` |",
+        f"| model | `{model}` |",
+        f"| generated | {generated} |",
+        "",
+        "Every figure below is a cited row of the facts table, written exactly as "
+        "the table writes it. Each link opens the first source line. Reproduce "
+        f"the table with `berth audit {table['cell']} --facts-only`.",
+        _HEADER_END,
+        "",
+    ])
+    return header + "\n" + body
+
+
+def unrender(text, table):
+    """Recover the model's note from rendered Markdown, for re-validation.
+
+    Strips the tool-written header and turns each linked citation back into
+    a bare one. A link that points anywhere but the fact's own file and first
+    line, or a provenance label that is not the fact's, is a problem: the
+    rendered note is what a reader sees, so it is checked as well.
+    """
+    facts = {f["id"]: f for f in table["facts"]}
+    problems = []
+    if _HEADER_START in text:
+        a = text.index(_HEADER_START)
+        if _HEADER_END not in text[a:]:
+            problems.append(Problem(0, 0, "header", "header block is not closed"))
+        else:
+            b = text.index(_HEADER_END, a) + len(_HEADER_END)
+            text = text[:a] + text[b:]
+            text = text.lstrip("\n")
+    link_re = re.compile(r"\[([^\[\]\n]*)\]\(([^()\s]*)\)")
+    out, last = [], 0
+    for m in link_re.finditer(text):
+        fid, target = m.group(1), m.group(2)
+        f = facts.get(fid)
+        if f is None:
+            continue
+        want = f"{Path(f['file']).name}#L{f['lines'][0]}"
+        if not target.endswith(want):
+            problems.append(Problem(0, 0, m.group(0), f"link must point at {want}"))
+        end = m.end()
+        label = f" ({f['provenance']})"
+        if f["provenance"]:
+            if text.startswith(label, end):
+                end += len(label)
+            else:
+                problems.append(Problem(0, 0, m.group(0),
+                                        f"missing provenance label{label}"))
+        out.append(text[last:m.start()])
+        out.append(f"[{fid}]")
+        last = end
+    out.append(text[last:])
+    return "".join(out), problems
+
+
+def validate_text(text, table):
+    """Validate a raw model note or a rendered note."""
+    note, problems = unrender(text, table)
+    return problems + validate(note, table)

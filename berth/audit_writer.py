@@ -1,0 +1,169 @@
+"""The prose half of `berth audit`: one model call, checked before it is kept.
+
+The model receives the facts table and the instructions below, and nothing
+else from the repository. Its reply is passed to the validator in
+berth.audit. A rejected reply is never repaired. It is retried once with the
+validator's errors appended to the instructions, and if the second reply is
+also rejected the command fails.
+
+The client library is the `audit` extra and is imported inside the function
+that calls the model, so importing this module needs nothing beyond the
+standard library.
+
+Sampling. The task specified temperature 0. The current model rejects
+`temperature`, `top_p` and `top_k` with a 400, and so does every model under
+the API version the SDK sends (2026-10-21), so no sampling parameter is sent.
+Determinism of the prose is not what makes the note trustworthy; the
+validator is, and it accepts only figures the extractor computed.
+"""
+
+import json
+import os
+
+from berth.audit import (
+    EXIT_MODEL,
+    EXIT_NO_EXTRA,
+    EXIT_NO_KEY,
+    EXIT_REJECTED,
+    HEADINGS,
+    MAX_WORDS,
+    UNVERIFIED,
+    validate,
+)
+
+# Confirmed against the provider's models overview on 2026-11-28, which names
+# Claude Opus 5.5 (`claude-opus-5-5`) as the starting model for most
+# workloads. BERTH_AUDIT_MODEL overrides it.
+DEFAULT_MODEL = "claude-opus-5-5"
+MAX_TOKENS = 16000
+INSTALL_HINT = "berth audit needs the audit extra: pip install 'berth-placement[audit]'"
+
+INSTRUCTIONS = f"""\
+You write a one-page audit note on one measured cell of an inference \
+benchmark corpus. The user message is the facts table for that cell, as \
+JSON. It is the only source you have. Each fact has an id, a kind (record, \
+derived, label or absent), a display string, a unit, and a short description \
+in "what".
+
+Write at most {MAX_WORDS} words in three sections, each introduced by a \
+Markdown heading of the form "## <title>", with these titles exactly and in \
+this order: {HEADINGS[0]}, {HEADINGS[1]}, {HEADINGS[2]}.
+
+Rules:
+- Every figure must be written exactly as its display string and followed at \
+once by its fact id in square brackets, for example: <display> [<id>]. No \
+formatting, unit or punctuation between the display string and the bracket.
+- Do no arithmetic. State no figure that is not in the table. Do not write \
+numbers as words. Do not compare figures by ratio or percentage.
+- Any digit anywhere in the note must be part of a cited display string or of \
+a bracketed fact id. This includes names: write the silicon and model names \
+only as cited display strings. The digits in a fact's "what" text are not \
+citable; to name a configuration, cite its config fact.
+- Cite every id in "required" at least once.
+- Cite every fact of kind "absent" inside {HEADINGS[1]}.
+- Anything you believe but cannot support from the table goes under a fourth \
+heading, "## {UNVERIFIED}", placed last, as sentences with no digits at all.
+- No other headings, no preamble before the first heading, no closing remarks.
+"""
+
+
+class MissingExtra(Exception):
+    pass
+
+
+class ModelError(Exception):
+    pass
+
+
+class MissingKey(ModelError):
+    pass
+
+
+class Rejected(Exception):
+    def __init__(self, problems, attempts):
+        super().__init__(f"note rejected after {attempts} attempts")
+        self.problems = problems
+        self.attempts = attempts
+
+
+def request_for(table, errors=None):
+    """The system text and the user text. The user text is the table, only."""
+    system = INSTRUCTIONS
+    if errors:
+        system += ("\nYour previous note was rejected by the validator for these "
+                   "reasons. Write a new note that avoids every one of them:\n"
+                   + "\n".join(f"- {e}" for e in errors) + "\n")
+    # Compact: the same table as --facts-only prints, without the indentation,
+    # which roughly halves what the call costs.
+    user = json.dumps(table, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return system, user
+
+
+def anthropic_call(model):
+    """A callable (system, user) -> (text, model_id) backed by the API.
+
+    Raises MissingExtra when the extra is not installed and MissingKey when
+    no key is set. Both are checked before any request is made.
+    """
+    try:
+        import anthropic
+    except ImportError:
+        raise MissingExtra(INSTALL_HINT) from None
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        raise MissingKey("berth audit needs ANTHROPIC_API_KEY set to call the model")
+    client = anthropic.Anthropic(api_key=key)
+
+    def call(system, user):
+        try:
+            resp = client.messages.create(
+                model=model,
+                max_tokens=MAX_TOKENS,
+                system=system,
+                messages=[{"role": "user", "content": user}],
+            )
+        except anthropic.APIConnectionError as e:
+            raise ModelError(f"could not reach the API: {e}") from None
+        except anthropic.APIStatusError as e:
+            raise ModelError(f"API error {e.status_code}: {e.message}") from None
+        if resp.stop_reason == "refusal":
+            raise ModelError("the model declined to write the note")
+        if resp.stop_reason == "max_tokens":
+            raise ModelError("the reply was cut off at max_tokens")
+        text = "".join(b.text for b in resp.content if b.type == "text")
+        return text, resp.model
+
+    return call
+
+
+def write(table, call, *, retries=1):
+    """Ask for a note and return (note, model_id) once one passes validation.
+
+    `call` takes (system, user) and returns (text, model_id). Tests pass a
+    stub; the command passes anthropic_call(model).
+    """
+    errors = None
+    problems = []
+    attempts = retries + 1
+    for _ in range(attempts):
+        system, user = request_for(table, errors)
+        text, model_id = call(system, user)
+        problems = validate(text, table)
+        if not problems:
+            return text, model_id
+        errors = [str(p) for p in problems]
+    raise Rejected(problems, attempts)
+
+
+def resolve_model():
+    return os.environ.get("BERTH_AUDIT_MODEL") or DEFAULT_MODEL
+
+
+def exit_code_for(exc):
+    if isinstance(exc, MissingExtra):
+        return EXIT_NO_EXTRA
+    if isinstance(exc, MissingKey):
+        return EXIT_NO_KEY
+    if isinstance(exc, Rejected):
+        return EXIT_REJECTED
+    return EXIT_MODEL
