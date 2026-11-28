@@ -40,6 +40,30 @@
   raw reply and the validator's problems are written to PATH under a first
   line that reads `REJECTED, not a valid note`. Nothing is written there
   otherwise.
+- `--link-base URL`, which prefixes every source link, for example with a
+  blob URL at a commit. The header names the link base, and `--validate`
+  requires every link in the body and the appendix to match it.
+- Facts for the records behind each median: `records_per_config_min` and
+  `records_per_config_max` across the cell, and `spread_ttft_widest` and
+  `spread_tpot_widest`, the widest relative spread between repeated records
+  ((maximum - minimum) / median at one configuration), each naming its
+  configuration. A cell with no repeated configuration gets the absent fact
+  `absent_repeats` instead of the spread facts.
+- The instructions say that a statement about agreement between repeated
+  records must cite the spread facts, and that a statement about all
+  configurations may not rest on one example.
+- The validator rejects a note whose first sentence with the word "median"
+  does not cite the records per configuration (both facts when they differ).
+- A test of the exit criterion: one false figure planted in 20 positions
+  across every section of a compliant note is rejected 20 of 20, as a bare
+  reply and as a rendered note.
+
+**Fixed**
+
+- Source links were computed relative to the `--out` path, so a note written
+  outside the repository linked back through the local folder layout. They
+  are now repository-relative, or prefixed with `--link-base`. Found in
+  review of a live note on `a100-80g_llama3-8b` that had passed validation.
 
 **Notes**
 

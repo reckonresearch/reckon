@@ -383,7 +383,7 @@ def cmd_audit(args):
 
     if args.validate:
         if (not args.facts or args.cell or args.facts_only or args.out
-                or args.save_rejected):
+                or args.save_rejected or args.link_base is not None):
             usage("usage: berth audit --validate NOTE --facts FACTS [--raw]")
         table = _json.loads(Path(args.facts).read_text())
         problems = audit.validate_text(Path(args.validate).read_text(), table,
@@ -401,13 +401,17 @@ def cmd_audit(args):
         usage("usage: berth audit <cell> [--facts-only | --out PATH]")
     if args.raw:
         usage("--raw applies only with --validate")
+    if args.link_base is not None:
+        bad = audit.check_link_base(args.link_base)
+        if bad:
+            usage(bad)
     try:
         table = audit.extract(args.cell)
     except audit.AuditError as e:
         usage(f"berth audit: {e}")
     if args.facts_only:
-        if args.save_rejected:
-            usage("--save-rejected applies only when writing a note")
+        if args.save_rejected or args.link_base is not None:
+            usage("--save-rejected and --link-base apply only when writing a note")
         sys.stdout.write(audit.dumps(table))
         raise SystemExit(audit.EXIT_OK)
     if (args.save_rejected and args.out
@@ -431,9 +435,9 @@ def cmd_audit(args):
         print(e, file=sys.stderr)
         raise SystemExit(w.exit_code_for(e)) from None
 
-    out_dir = Path(args.out).resolve().parent if args.out else None
     md = audit.render(note, table, model=model_id,
-                      generated=datetime.date.today().isoformat(), out_dir=out_dir)
+                      generated=datetime.date.today().isoformat(),
+                      link_base=args.link_base)
     if args.out:
         Path(args.out).write_text(md)
         print(f"wrote {args.out}", file=sys.stderr)
@@ -533,6 +537,9 @@ def build_parser():
     au.add_argument("--facts-only", action="store_true",
                     help="print the facts table and exit. No extra, no network.")
     au.add_argument("--out", metavar="PATH", help="write the note to PATH")
+    au.add_argument("--link-base", metavar="URL",
+                    help="prefix every source link with URL, such as a blob URL at a "
+                         "commit. Links are repository-relative without it.")
     au.add_argument("--validate", metavar="NOTE",
                     help="check NOTE against --facts and exit. No extra, no network.")
     au.add_argument("--facts", metavar="FACTS",

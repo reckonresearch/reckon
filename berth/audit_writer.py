@@ -64,7 +64,9 @@ which configuration each comes from, and each names its config fact. Say \
 plainly what the records do not show. Say where the note stops, citing the \
 source hash. You may cite other facts to illustrate a point, such as one \
 configuration's median, but do not list them all: the tool appends a table of \
-every configuration after your note.
+every configuration after your note. If the table holds absent_repeats, no \
+configuration was measured twice, and the note must not claim the repeats \
+agree.
 
 Write at most {MAX_WORDS} words in three sections, each introduced by a \
 Markdown heading of the form "## <title>", with these titles exactly and in \
@@ -75,7 +77,20 @@ Rules:
 once by its fact id in square brackets, for example: <display> [<id>]. No \
 formatting, unit or punctuation between the display string and the bracket.
 - Do no arithmetic. State no figure that is not in the table. Do not write \
-numbers as words. Do not compare figures by ratio or percentage.
+numbers as words. Do not compute a ratio or a percentage yourself.
+- Where you first write the word "median", state in that same sentence how \
+many records each configuration holds, citing records_per_config_min, and \
+records_per_config_max as well when the two displays differ. When they are \
+equal, cite either. The validator rejects a note whose first "median" \
+sentence lacks it.
+- Any statement about agreement between repeated records (how close, \
+consistent, stable, noisy or repeatable they are) must cite spread_ttft_widest \
+or spread_tpot_widest, whichever metric it is about. These are the widest \
+relative spreads in the cell, and each names its configuration. A spread at \
+one configuration you picked does not show agreement anywhere else.
+- A statement about all configurations may not rest on one example. Support \
+it with a summary fact, a spread fact or records_per_config_min and \
+records_per_config_max, never with a single configuration's figure.
 - Any digit anywhere in the note must be part of a cited display string or of \
 a bracketed fact id. This includes names: write the silicon and model names \
 only as cited display strings. The digits in a fact's "what" text are not \

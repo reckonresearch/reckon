@@ -16,7 +16,6 @@ records only: it reads no estimate, no calibration and no fitted parameter.
 """
 
 import json
-import os
 import re
 import statistics
 import unicodedata
@@ -56,6 +55,11 @@ NUMBER_WORDS = tuple((
 _NUMBER_WORD_RE = re.compile(r"\b(" + "|".join(NUMBER_WORDS) + r")\b", re.IGNORECASE)
 
 _CITE_RE = re.compile(r"\[([^\[\]\n]*)\]")
+_MEDIAN_RE = re.compile(r"\bmedians?\b", re.IGNORECASE)
+# Where a sentence ends: terminal punctuation then whitespace, a blank line,
+# or a line break before a heading or a list item.
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s)|\n[ \t]*\n|\n(?=[ \t]*(?:#|[-*+][ \t]|\d+[.)][ \t]))")
+RECORDS_PER_CONFIG = ("records_per_config_min", "records_per_config_max")
 _HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$")
 _HEADER_START = "<!-- berth-audit:header"
 _HEADER_END = "<!-- /berth-audit:header -->"
@@ -229,6 +233,7 @@ def extract(cell, measured_dir=None):
         groups.setdefault((r["batch"], r["avg_prompt_tokens"], r["avg_output_tokens"]),
                           []).append((i, r))
     medians = {"ttft": [], "tpot": []}  # (exact median, fact id, config id)
+    per_config = []  # (config id, lines, records, {metric: (min, max, median)})
     for (b, p, o) in sorted(groups):
         rows = groups[(b, p, o)]
         lines = [i for i, _ in rows]
@@ -236,8 +241,11 @@ def extract(cell, measured_dir=None):
         desc = f"batch {b}, {p} prompt tokens, {o} output tokens"
         facts.append(_fact(f"config_{suffix}", "record", desc, "", cell_file, lines,
                            source, f"one configuration, {len(rows)} records"))
+        stats = {}
+        per_config.append((f"config_{suffix}", lines, len(rows), stats))
         for metric, key in (("ttft", "measured_ttft_ms"), ("tpot", "measured_tpot_ms")):
             vals = [r[key] for _, r in rows]
+            stats[metric] = (min(vals), max(vals), statistics.median(vals))
             for stat, fn in (("median", statistics.median), ("min", min), ("max", max)):
                 fid = f"{metric}_{stat}_{suffix}"
                 display, unit = fmt_ms(fn(vals))
@@ -247,10 +255,43 @@ def extract(cell, measured_dir=None):
             medians[metric].append((statistics.median(vals), f"{metric}_median_{suffix}",
                                     f"config_{suffix}"))
 
+    by_id = {f["id"]: f for f in facts}
+
+    # How many records stand behind each median, and how far repeated records
+    # at one configuration disagree. A note that says the repeats agree must
+    # cite the widest spread in the cell, not one example. Ties go to the
+    # first configuration in batch, prompt, output order.
+    uniform = len({c[2] for c in per_config}) == 1
+    for end, pick, word in (("min", min, "fewest"), ("max", max, "most")):
+        cfg, lines, n, _ = pick(per_config, key=lambda c: c[2])
+        where = ("the same at every configuration" if uniform else
+                 f"{word} records at any one configuration, at {by_id[cfg]['display']}")
+        fact = _fact(f"records_per_config_{end}", "derived",
+                     f"{n} record" + ("" if n == 1 else "s"), "records", cell_file, lines,
+                     source, f"records per configuration, {where}; each median, minimum "
+                     "and maximum is taken over one configuration's records")
+        fact["config"] = cfg
+        facts.append(fact)
+    repeated = [c for c in per_config if c[2] >= 2]
+    if repeated:
+        for metric, key in (("ttft", "measured_ttft_ms"), ("tpot", "measured_tpot_ms")):
+            def rel(c, metric=metric):
+                lo, hi, med = c[3][metric]
+                return (hi - lo) / med if med else 0.0
+            best = max(repeated, key=rel)
+            cfg, lines = best[0], best[1]
+            fact = _fact(f"spread_{metric}_widest", "derived",
+                         f"{sig3(rel(best) * 100)}%", "%", cell_file, lines, source,
+                         f"widest relative spread of {key} between repeated records at "
+                         f"one configuration, (maximum - minimum) / median, across every "
+                         f"configuration with more than one record; it is at "
+                         f"{by_id[cfg]['display']}")
+            fact["config"] = cfg
+            facts.append(fact)
+
     # The range of the cell, chosen here so the model never compares figures.
     # Chosen on the exact medians, not the rounded displays; a tie goes to the
     # first configuration in batch, prompt, output order.
-    by_id = {f["id"]: f for f in facts}
     summary_ids = []
     for metric, name in (("ttft", "TTFT"), ("tpot", "TPOT")):
         ranked = medians[metric]
@@ -298,6 +339,10 @@ def extract(cell, measured_dir=None):
         absent.append(("absent_device_identity",
                        "device identity was not captured on the machine",
                        f"silicon_provenance is {silicon_prov}, not captured"))
+    if not repeated:
+        absent.append(("absent_repeats", "no configuration was measured more than once",
+                       "every configuration holds a single record, so no spread "
+                       "between repeated records can be computed"))
     if any("assumed" in p for p in entry["precision"]):
         absent.append(("absent_precision", "precision was not recorded by the run",
                        "the manifest marks the precision as assumed"))
@@ -472,6 +517,8 @@ def validate(note, table):
         if fid not in cited_ids:
             problems.append(Problem(0, 0, fid, "required fact is not cited"))
 
+    problems += _median_rule(note, table, facts, cited)
+
     dns = span(HEADINGS[1])
     for f in table["facts"]:
         if f["kind"] != "absent":
@@ -503,6 +550,48 @@ def validate(note, table):
     return problems
 
 
+def _sentence(note, at):
+    """(start, end) of the sentence that holds offset `at`."""
+    start, end = 0, len(note)
+    for m in _SENTENCE_END_RE.finditer(note):
+        if m.end() <= at:
+            start = m.end()
+        elif m.start() >= at:
+            end = m.end()
+            break
+    return start, end
+
+
+def _median_rule(note, table, facts, cited):
+    """The first use of the word median must say how many records it is over.
+
+    A median of two records is not a median of fifty, and the reader cannot
+    tell which without the count. The sentence that first says "median" must
+    cite records_per_config_min, and records_per_config_max too when the two
+    differ. The word inside a bracketed id does not count.
+    """
+    if not all(i in facts for i in RECORDS_PER_CONFIG):
+        return []
+    brackets = [(m.start(), m.end()) for m in _CITE_RE.finditer(note)]
+    first = next((m for m in _MEDIAN_RE.finditer(note)
+                  if not any(a <= m.start() < b for a, b in brackets)), None)
+    if first is None:
+        return []
+    lo, hi = RECORDS_PER_CONFIG
+    need = [lo] if facts[lo]["display"] == facts[hi]["display"] else [lo, hi]
+    a, b = _sentence(note, first.start())
+    here = {fid for fid, at in cited if a <= at < b}
+    if len(need) == 1 and here & set(RECORDS_PER_CONFIG):
+        return []
+    missing = [i for i in need if i not in here]
+    if not missing:
+        return []
+    what = " or ".join(RECORDS_PER_CONFIG) if len(need) == 1 else " and ".join(missing)
+    return [Problem(*_pos(note, first.start()), first.group(0),
+                    "the first sentence that says median must state the records per "
+                    f"configuration: cite {what} in it")]
+
+
 def word_count(note):
     """Whitespace-separated words, headings included, citation brackets not.
 
@@ -519,19 +608,39 @@ def word_count(note):
 # --------------------------------------------------------------------------
 
 
-def _link(fact, repo_root, out_dir):
-    target = Path(fact["file"])
-    if out_dir is not None:
-        rel = os.path.relpath(Path(repo_root) / target, Path(out_dir))
-        target = Path(rel)
-    return f"{target.as_posix()}#L{fact['lines'][0]}"
+def _link(fact, link_base=None):
+    """A source link: the repository-relative path and first line.
+
+    Never relative to where the note is written, so a note moved or written
+    outside the repository does not encode the local folder layout. With a
+    link base, such as a blob URL at a commit, the path is appended to it.
+    """
+    target = f"{Path(fact['file']).as_posix()}#L{fact['lines'][0]}"
+    return f"{link_base.rstrip('/')}/{target}" if link_base else target
+
+
+def check_link_base(link_base):
+    """None if usable as a link prefix, else the reason it is not."""
+    if not link_base or not link_base.rstrip("/"):
+        return "--link-base must not be empty"
+    bad = sorted({ch for ch in link_base if ch.isspace() or ch in '()<>"`|[]'})
+    if bad:
+        return f"--link-base must not contain {' '.join(map(repr, bad))}"
+    return None
 
 
 _CONFIG_ID_RE = re.compile(r"^config_b(\d+)_p(\d+)_o(\d+)$")
-_LINK_DIR_RE = re.compile(r"\]\(([^()\s]*/)?([^()/\s]+#L\d+)")
+_LINK_BASE_RE = re.compile(r"^\| link base \| (?:`([^`]*)`|repository root) \|$")
 
 
-def _header(table, model, generated):
+def _link_base_row(link_base):
+    return (f"| link base | `{link_base.rstrip('/')}` |" if link_base
+            else "| link base | repository root |")
+
+
+def _header(table, model, generated, link_base=None):
+    where = (f"Links are prefixed with `{link_base.rstrip('/')}`." if link_base
+             else "Links are relative to the repository root.")
     return [
         f"{_HEADER_START} written by berth, not by the model -->",
         f"# Audit note: {table['cell']}",
@@ -543,15 +652,16 @@ def _header(table, model, generated):
         f"| raw_md5 | `{table['raw_md5']}` |",
         f"| model | `{model}` |",
         f"| generated | {generated} |",
+        _link_base_row(link_base),
         "",
         "Every figure in the body is a cited row of the facts table, written exactly "
-        "as the table writes it. Each link opens the first source line. Reproduce "
-        f"the table with `berth audit {table['cell']} --facts-only`.",
+        f"as the table writes it. Each link opens the first source line. {where} "
+        f"Reproduce the table with `berth audit {table['cell']} --facts-only`.",
         _HEADER_END,
     ]
 
 
-def appendix(table, *, repo_root=None, out_dir=None):
+def appendix(table, *, link_base=None):
     """The tool-written table of every configuration, as Markdown lines.
 
     One row per configuration: batch, prompt tokens, output tokens, median
@@ -560,10 +670,9 @@ def appendix(table, *, repo_root=None, out_dir=None):
     the first source line, with the fact id as the link title.
     """
     facts = {f["id"]: f for f in table["facts"]}
-    repo_root = repo_root or _REPO
 
     def cell(text, fact):
-        return f'[{text}]({_link(fact, repo_root, out_dir)} "{fact["id"]}")'
+        return f'[{text}]({_link(fact, link_base)} "{fact["id"]}")'
 
     rows, provs = [], set()
     for f in table["facts"]:
@@ -591,29 +700,29 @@ def appendix(table, *, repo_root=None, out_dir=None):
     ]
 
 
-def render(note, table, *, model, generated, repo_root=None, out_dir=None):
+def render(note, table, *, model, generated, link_base=None):
     """Markdown for a validated note: header, linked body, appendix.
 
     The header and the appendix are written here, not by the model. Each
     citation in the body becomes a link to its source file and first line,
     and each figure carries the provenance label of the fact it came from.
+    Links are repository-relative, or prefixed with link_base.
     """
     facts = {f["id"]: f for f in table["facts"]}
-    repo_root = repo_root or _REPO
 
     def sub(m):
         fid = m.group(1)
         if fid not in facts:
             return m.group(0)
         f = facts[fid]
-        out = f"[{fid}]({_link(f, repo_root, out_dir)})"
+        out = f"[{fid}]({_link(f, link_base)})"
         if f["provenance"]:
             out += f" ({f['provenance']})"
         return out
 
     body = _CITE_RE.sub(sub, note.strip())
-    return "\n".join([*_header(table, model, generated), "", body, "",
-                      *appendix(table, repo_root=repo_root, out_dir=out_dir)]) + "\n"
+    return "\n".join([*_header(table, model, generated, link_base), "", body, "",
+                      *appendix(table, link_base=link_base)]) + "\n"
 
 
 def _block(text, start, end, name, problems):
@@ -628,25 +737,21 @@ def _block(text, start, end, name, problems):
     return a, b + len(end)
 
 
-def _canon(lines):
-    # Link targets are relative to wherever the note was written, so only
-    # the file name and line number are compared.
-    return [_LINK_DIR_RE.sub(r"](\2", ln) for ln in lines]
-
-
 def unrender(text, table, *, raw=False):
     """Recover the model's body from a rendered note, and check what the tool wrote.
 
     A rendered note is what a reader sees, so it is checked as well as the
     body: the header must name this cell, the appendix must be exactly the one
     the facts table produces, every link must point at its fact's file and
-    first line, and every provenance label must be the fact's own. With
+    first line under the link base the header names, and every provenance
+    label must be the fact's own. With
     raw=True a note with neither block is accepted as a bare model reply;
     otherwise their absence is itself a problem, so deleting both cannot pass a
     tampered note off as a raw one.
     """
     facts = {f["id"]: f for f in table["facts"]}
     problems = []
+    link_base = None
     head = _block(text, _HEADER_START, _HEADER_END, "header", problems)
     appx = _block(text, _APPENDIX_START, _APPENDIX_END, "appendix", problems)
     if not head and not appx and not raw:
@@ -668,12 +773,18 @@ def unrender(text, table, *, raw=False):
             if want not in block:
                 problems.append(Problem(*_pos(text, head[0]), want,
                                         "header does not match the facts table"))
+        bases = [m for m in map(_LINK_BASE_RE.match, block) if m]
+        if len(bases) != 1:
+            problems.append(Problem(*_pos(text, head[0]), "| link base |",
+                                    "header must name the link base exactly once"))
+        else:
+            link_base = bases[0].group(1)
     if appx:
         if text[appx[1]:].strip():
             problems.append(Problem(*_pos(text, appx[1]), text[appx[1]:].strip()[:40],
                                     "text after the appendix"))
         raw_lines = text[appx[0]:appx[1]].splitlines()
-        got, want = _canon(raw_lines), _canon(appendix(table))
+        got, want = raw_lines, appendix(table, link_base=link_base)
         first_line = _pos(text, appx[0])[0]
         for k in range(max(len(got), len(want))):
             if k >= len(got) or k >= len(want) or got[k] != want[k]:
@@ -701,8 +812,8 @@ def unrender(text, table, *, raw=False):
         f = facts.get(fid)
         if f is None:
             continue
-        want = f"{Path(f['file']).name}#L{f['lines'][0]}"
-        if not target.endswith(want):
+        want = _link(f, link_base)
+        if target != want:
             problems.append(Problem(0, 0, m.group(0), f"link must point at {want}"))
         end = m.end()
         label = f" ({f['provenance']})"

@@ -13,6 +13,7 @@ fitted. The note describes measured records and nothing else.
 ```
 berth audit <cell>                               write a note (needs the audit extra and a key)
 berth audit <cell> --out PATH                    write the note to PATH
+berth audit <cell> --link-base URL               prefix every source link with URL
 berth audit <cell> --save-rejected PATH          on a final rejection, keep the last reply
 berth audit <cell> --facts-only                  print the facts table
 berth audit --validate NOTE --facts FACTS        check a rendered note
@@ -35,13 +36,14 @@ fact has:
 | `id` | a short stable identifier, such as `ttft_median_b8_p2049_o128` |
 | `kind` | `record`, `derived`, `label` or `absent` |
 | `display` | the exact string the note must use |
-| `unit` | `ms`, `s`, `tokens`, `records` or empty |
+| `unit` | `ms`, `s`, `%`, `tokens`, `records` or empty |
 | `file`, `lines` | the source file and the 1-based line numbers the fact comes from |
 | `provenance` | `measured` for figures from the records, the record's `silicon_provenance` for the silicon identity, `manifest` for manifest metadata, empty for absent facts |
 | `what` | a plain description, for the model and the reader |
 
 Summary facts also carry `config`, the id of the configuration fact they
-come from, and `selects`, the id of the median they select.
+come from, and `selects`, the id of the median they select. The
+records-per-configuration and spread facts carry `config` too.
 
 The facts:
 
@@ -60,6 +62,16 @@ The facts:
   chooses them on the exact medians, not the rounded displays, and a tie goes
   to the first configuration in batch, prompt, output order. The model does
   no comparison.
+- **Repeat facts.** How many records stand behind each median, and how far
+  repeated records disagree. `records_per_config_min` and
+  `records_per_config_max` are the fewest and the most records at any one
+  configuration in the cell. `spread_ttft_widest` and `spread_tpot_widest`
+  are the widest relative spread between repeated records, (maximum -
+  minimum) / median at one configuration, over every configuration with more
+  than one record, shown as a percentage with three significant figures. Each
+  names its configuration in `config` and in its description. A tie goes to
+  the first configuration. A cell where no configuration has more than one
+  record gets the absent fact `absent_repeats` and no spread facts.
 - **Label facts.** `source`, `silicon`, `model_name` and `silicon_provenance`
   from the records; `precision` and `raw_md5` from the manifest. The extractor
   refuses a cell whose records and manifest disagree on source, silicon,
@@ -67,8 +79,9 @@ The facts:
 - **Absent facts.** What the records cannot show: power draw when `power_w`
   is null on every line, output quality (no field records it), per-request
   timing (each record holds aggregate timings), device identity when
-  `silicon_provenance` is not `captured`, and precision when the manifest
-  marks it as assumed.
+  `silicon_provenance` is not `captured`, precision when the manifest marks
+  it as assumed, and repeats (`absent_repeats`) when no configuration was
+  measured more than once.
 
 **Display format.** Timings have three significant figures, and trailing
 zeros are kept so all three are always visible: `12.0 ms`, `185 ms`. A value
@@ -79,7 +92,8 @@ four-figure `1000 ms`.
 **Required facts.** `required` lists every absent fact, the four summary
 facts, `record_count`, `label_silicon`, `label_model`,
 `label_silicon_provenance` and `label_raw_md5`. Every other fact can be cited
-but doesn't have to be. Two runs on one cell print byte-identical tables.
+but doesn't have to be, though the median rule below makes the
+records-per-configuration facts required in practice. Two runs on one cell print byte-identical tables.
 
 ### 2. Writer (`berth/audit_writer.py`, behind the `audit` extra)
 
@@ -99,6 +113,23 @@ and on what, give the range using the summary facts, say plainly what the
 records do not show, and say where the note stops. It may cite optional facts
 to illustrate a point but should not list them all, because the tool appends
 every configuration.
+
+The instructions also set three rules about repeated records:
+
+- The sentence that first uses the word "median" must say how many records
+  each configuration holds, citing `records_per_config_min`, and
+  `records_per_config_max` too when the two displays differ. The validator
+  enforces this (rule 8 below).
+- A statement about agreement between repeated records, such as how close,
+  consistent, stable or repeatable they are, must cite `spread_ttft_widest`
+  or `spread_tpot_widest`. A spread at one configuration the model picked
+  shows nothing about the others.
+- A statement about all configurations may not rest on one example. It needs
+  a summary fact, a spread fact or the records-per-configuration facts.
+
+The last two are instructions only. The validator does not detect a claim of
+agreement or a claim about all configurations, because doing that reliably
+would mean reading meaning from prose. See "What this does not establish".
 
 Before any other instruction about content, the instructions state the rule
 that a spelled-out count breaks: never spell a number as a word, and never
@@ -148,6 +179,13 @@ them hold:
 7. The body is at most 300 words. Words are whitespace-separated tokens that
    contain a letter or digit, headings included. Bracketed ids are
    references, not prose, and do not count.
+8. The sentence holding the first "median" or "medians" (any case) cites
+   `records_per_config_min` or `records_per_config_max`, and both when their
+   displays differ. The word inside a bracketed id, such as
+   `[summary_ttft_median_low]`, does not count. A sentence ends at `.`, `!`
+   or `?` followed by whitespace, at a blank line, or at a line break before
+   a heading or a list item. A note that never writes the word is not held to
+   this rule.
 
 On rejection the command prints each offending token with its line and
 column, and exits 1. It never repairs a note. When writing, one retry is
@@ -186,8 +224,8 @@ usage error with `--facts-only` or `--validate`.
 On success the tool writes Markdown in three parts:
 
 - **Header**, between `<!-- berth-audit:header -->` markers: the cell, the
-  file, the manifest `raw_md5`, the model identifier the API reported, and
-  the generation date.
+  file, the manifest `raw_md5`, the model identifier the API reported, the
+  generation date, and the link base.
 - **Body**, the model's note. Each fact id links to its source file and first
   line, and is followed by the fact's provenance label.
 - **Appendix**, between `<!-- berth-audit:appendix -->` markers, titled
@@ -197,16 +235,28 @@ On success the tool writes Markdown in three parts:
   are written by the tool, so the word limit and the digit rules don't apply
   to them.
 
-By default `--validate` expects a rendered note. It regenerates the appendix
-from the facts table and requires an exact match, comparing only the file
-name of each link because link paths depend on where the note was written.
-A changed figure, a deleted, added or reordered row, a moved link or a
+**Links.** Every source link is the repository-relative path of the fact's
+file and its first line, such as `data/measured/a100-80g_llama3-8b.jsonl#L4`,
+wherever the note is written. A note written outside the repository does not
+link back through the local folder layout. `--link-base URL` prefixes every
+link with URL, for example
+`https://github.com/<owner>/<repo>/blob/<commit>`, so the links open the
+records at that commit. The header records the choice as `| link base |
+repository root |` or `` | link base | `URL` | ``. A trailing slash on URL is
+dropped. URL must not be empty and must not contain whitespace or any of
+``( ) < > " ` | [ ]``. The option is a usage error with `--facts-only` or
+`--validate`.
+
+By default `--validate` expects a rendered note. It reads the link base from
+the header, regenerates the appendix from the facts table under that base
+and requires an exact match. A changed figure, a deleted, added or reordered row, a moved link or a
 changed id is rejected, and so is text after the appendix. A note with the
 appendix removed is rejected. A note with both the header and the appendix
 removed is also rejected, so stripping them can't pass a tampered note off as
-a raw one. The header must name this cell, file and `raw_md5`. Every link in
-the body must point at its fact's file and first line, and every provenance
-label must be the fact's own.
+a raw one. The header must name this cell, file and `raw_md5`, and name the
+link base exactly once. Every link in the body must be exactly its fact's
+file and first line under that base, so a path relative to some output
+folder is rejected. Every provenance label must be the fact's own.
 
 `--raw` checks a bare model reply, with no header and no appendix, against
 the body rules. Line and column positions for body problems refer to the
@@ -230,19 +280,19 @@ This example starts from a model reply that passes for
 
 - Line 5, `11.0 s [summary_ttft_median_high]` changed to `11.1 s
   [summary_ttft_median_high]`.
-- Line 7, a new sentence: `The worst request took about 3500 ms.`
+- Line 9, a new sentence: `The worst request took about 3500 ms.`
 - The citation `Power draw was not recorded [absent_power].` deleted.
-- Line 19, under Unverified: `Time to first token seems to grow roughly 17x
+- Line 21, under Unverified: `Time to first token seems to grow roughly 17x
   with prompt length here.`
 
 ```
 $ berth audit a100-80g_llama3-8b --facts-only > facts.json
 $ berth audit --validate rejected-example.md --facts facts.json --raw
-5:169: '11.1 s [summary_ttft_median_high]': figure does not match summary_ttft_median_high, whose display is '11.0 s'
-5:169: '11.1': figure not supplied by a cited fact
-7:30: '3500': figure not supplied by a cited fact
-19:43: '17': Unverified must contain no digits
-19:43: '17': figure not supplied by a cited fact
+5:218: '11.1 s [summary_ttft_median_high]': figure does not match summary_ttft_median_high, whose display is '11.0 s'
+5:218: '11.1': figure not supplied by a cited fact
+9:30: '3500': figure not supplied by a cited fact
+21:43: '17': Unverified must contain no digits
+21:43: '17': figure not supplied by a cited fact
 note: 'absent_power': absent fact must be cited under What the run does not show
 note: 'absent_power': required fact is not cited
 rejected: 7 problem(s) in rejected-example.md
@@ -262,7 +312,7 @@ batch 8, 2049 prompt tokens, 128 output tokens changed from `1.10 s` to
 
 ```
 $ berth audit --validate tampered-appendix.md --facts facts.json
-54:224: '[1.01 s](data/measured/a100-80g_llama3-8b.jsonl#L4 "ttft_median_b8_p2049_o128")': appendix does not match the facts table
+57:224: '[1.01 s](data/measured/a100-80g_llama3-8b.jsonl#L4 "ttft_median_b8_p2049_o128")': appendix does not match the facts table
 rejected: 1 problem(s) in tampered-appendix.md
 ```
 
@@ -274,14 +324,29 @@ around a figure describes it correctly. A sentence can attach a real median
 to the wrong claim. The links let a reader check each one against its source
 line, and that check is the reader's to make.
 
+In particular, the rules on agreement between repeated records and on claims
+about all configurations are given to the model but not enforced. A note
+that says the repeats agree closely while citing one configuration's minimum
+and maximum, and never the spread facts, passes the validator. The spread
+facts make the honest statement available and cheap to cite. They do not
+make the dishonest one impossible.
+
 ## Tests
 
 `tests/test_audit.py` runs with no network and without the extra; the model
-is a stub. For all seven cells it recomputes every median, and the four
-summary facts, from the raw lines. It also passes a compliant note for each
-cell and checks that the appendix holds every configuration. It rejects 20
-of 20 planted false figures across five kinds of plant, and eleven kinds of
-tampering with a rendered note. It checks that the instructions state the
+is a stub. For all seven cells it recomputes every median, the four summary
+facts, the records per configuration and the widest spreads from the raw
+lines. It also passes a compliant note for each cell and checks that the
+appendix holds every configuration. It rejects 20 of 20 planted false figures
+across five kinds of plant, and eleven kinds of tampering with a rendered
+note. For the exit criterion it plants one false figure (`7.77 ms`) in 20
+positions across every section of a compliant note and checks that each
+plant is rejected at its own line and column, as a bare reply and as a
+rendered note. It checks that links stay repository-relative when the note
+is written outside the repository, that `--link-base` prefixes every link,
+and that a link that disagrees with the header's link base is rejected. It
+checks the median rule on all seven cells, and on synthetic cells where the
+records per configuration differ and where no configuration repeats. It checks that the instructions state the
 number-word rule before the note rules and list every rejected word, that
 the forbidden example is rejected and the given one passes, and that
 `--save-rejected` writes the last reply and its problems only on a final

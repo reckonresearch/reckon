@@ -83,16 +83,24 @@ def compliant_note(t, variant=0):
     mid = configs[len(configs) // 2]
     mid_ttft = "ttft_median_" + mid[len("config_"):]
     absent = [x["id"] for x in t["facts"] if x["kind"] == "absent"]
+    lo, hi = audit.RECORDS_PER_CONFIG
+    rpc = c(lo) if f[lo]["display"] == f[hi]["display"] else f"{c(lo)} to {c(hi)}"
+    st, sp = "spread_ttft_widest", "spread_tpot_widest"
     if variant == 0:
         shows = [
             f"The cell holds {c('record_count')} of {c('label_model')} on "
             f"{c('label_silicon')}, whose identity was {c('label_silicon_provenance')}.",
             "",
-            f"Across configurations, median time to first token runs from {c(tl)} at "
+            f"Across configurations, each holding {rpc}, median time to first token "
+            f"runs from {c(tl)} at "
             f"{c(f[tl]['config'])} to {c(th)} at {c(f[th]['config'])}. Median time per "
             f"output token runs from {c(pl)} at {c(f[pl]['config'])} to {c(ph)} at "
             f"{c(f[ph]['config'])}. In between, {c(mid)} gives a median time to first "
             f"token of {c(mid_ttft)}.",
+            "",
+            f"Repeated records differ by at most {c(st)} in time to first token, at "
+            f"{c(f[st]['config'])}, and by at most {c(sp)} in time per output token, "
+            f"at {c(f[sp]['config'])}.",
         ]
         stops = (f"It covers the file whose source hash was {c('label_raw_md5')} "
                  f"and no other run, silicon or serving setting.")
@@ -102,10 +110,14 @@ def compliant_note(t, variant=0):
             f"Measured: {c('label_model')} on {c('label_silicon')} "
             f"({c('label_silicon_provenance')}), {c('record_count')}.",
             "",
-            f"Median TTFT spans {c(tl)} ({c(f[tl]['config'])}) to {c(th)} "
+            f"Median TTFT, over {rpc} per configuration, spans {c(tl)} "
+            f"({c(f[tl]['config'])}) to {c(th)} "
             f"({c(f[th]['config'])}); median TPOT spans {c(pl)} ({c(f[pl]['config'])}) "
             f"to {c(ph)} ({c(f[ph]['config'])}). For one middle point, {c(mid)}, "
             f"median TTFT is {c(mid_ttft)}.",
+            "",
+            f"The widest spread between repeated records is {c(st)} for TTFT "
+            f"({c(f[st]['config'])}) and {c(sp)} for TPOT ({c(f[sp]['config'])}).",
         ]
         stops = f"Nothing beyond the run with hash {c('label_raw_md5')}."
         unverified = "Larger batches look slower per token."
@@ -223,7 +235,7 @@ def test_display_rule():
 @pytest.mark.parametrize("cell", CELLS)
 def test_every_timing_shows_three_figures(cell, tables):
     for f in tables[cell]["facts"]:
-        if f["kind"] != "derived":
+        if f["kind"] != "derived" or f["unit"] not in ("ms", "s"):
             continue
         number, unit = f["display"].split(" ")
         assert unit in ("ms", "s") and f["unit"] == unit
@@ -276,6 +288,8 @@ def _resolve(fact):
                 for rows in groups.values()]
         value, at = (min if end == "low" else max)(meds, key=lambda m: m[0])
         return fact["display"] == expected_display(value) and fact["lines"] == at
+    if fid.startswith(("records_per_config_", "spread_")):
+        return _resolve_repeats(fact)
     if fact["kind"] == "derived":
         metric, stat = fid.split("_")[:2]
         key = {"ttft": "measured_ttft_ms", "tpot": "measured_tpot_ms"}[metric]
@@ -296,6 +310,41 @@ def _resolve(fact):
         return all(f"batch {r['batch']}, {r['avg_prompt_tokens']} prompt tokens, "
                    f"{r['avg_output_tokens']} output tokens" == fact["display"] for r in rs)
     raise AssertionError(f"no resolver for {fid}")
+
+
+def _groups(path):
+    """Records by configuration, in batch, prompt, output order, with line numbers."""
+    groups = {}
+    for n, ln in enumerate((ROOT / path).read_text().splitlines(), start=1):
+        r = json.loads(ln)
+        groups.setdefault((r["batch"], r["avg_prompt_tokens"], r["avg_output_tokens"]),
+                          []).append((n, r))
+    return [(f"config_b{b}_p{p}_o{o}", groups[(b, p, o)]) for b, p, o in sorted(groups)]
+
+
+def expected_percent(x):
+    return f"{x * 100:#.3g}".rstrip(".") + "%"
+
+
+def _resolve_repeats(fact):
+    """Records per configuration and the widest spread, from the whole file."""
+    groups = _groups(fact["file"])
+    fid = fact["id"]
+    if fid.startswith("records_per_config_"):
+        pick = min if fid.endswith("_min") else max
+        cfg, rows = pick(groups, key=lambda g: len(g[1]))
+        n = len(rows)
+    else:
+        key = {"ttft": "measured_ttft_ms", "tpot": "measured_tpot_ms"}[fid.split("_")[1]]
+
+        def rel(g):
+            v = [r[key] for _, r in g[1]]
+            return (max(v) - min(v)) / statistics.median(v)
+        cfg, rows = max((g for g in groups if len(g[1]) > 1), key=rel)
+    ok = fact["config"] == cfg and fact["lines"] == [n_ for n_, _ in rows]
+    if fid.startswith("records_per_config_"):
+        return ok and fact["display"] == f"{n} records"
+    return ok and fact["display"] == expected_percent(rel((cfg, rows)))
 
 
 def _resolve_any(fact):
@@ -982,3 +1031,292 @@ def test_save_rejected_usage_errors(tables, tmp_path):
             main(argv)
         assert e.value.code == audit.EXIT_USAGE, argv
     assert not saved.exists()
+
+
+# --------------------------------------------------------------------------
+# Source links: repository-relative, or under a stated link base
+# --------------------------------------------------------------------------
+
+_TARGET_RE = re.compile(r"\]\(([^()\s]+#L\d+)")
+BASE = "https://github.com/example/reckon/blob/0123456789abcdef0123456789abcdef01234567"
+
+
+def _targets(md):
+    return _TARGET_RE.findall(md)
+
+
+def test_links_are_repository_relative_wherever_the_note_is_written(
+        tables, monkeypatch, tmp_path):
+    t = tables[CELLS[0]]
+    monkeypatch.setattr(w, "anthropic_call", lambda model: stub(compliant_note(t)))
+    # Deep inside a folder that is not the repository, so a path relative to
+    # the output would have to climb out through the local layout.
+    out = tmp_path / "far" / "away" / "note.md"
+    out.parent.mkdir(parents=True)
+    with pytest.raises(SystemExit) as e:
+        main(["audit", CELLS[0], "--out", str(out)])
+    assert e.value.code == 0
+    md = out.read_text()
+    targets = _targets(md)
+    assert len(targets) > len(_appendix_rows(md))
+    assert all(x.startswith(t["file"] + "#L") or x.startswith(t["manifest"] + "#L")
+               for x in targets), targets
+    assert ".." not in md and str(tmp_path) not in md and str(ROOT) not in md
+    assert "| link base | repository root |" in md
+    assert audit.validate_text(md, t) == []
+
+
+def test_link_base_prefixes_every_link(tables, monkeypatch, tmp_path):
+    t = tables[CELLS[0]]
+    monkeypatch.setattr(w, "anthropic_call", lambda model: stub(compliant_note(t)))
+    out = tmp_path / "note.md"
+    with pytest.raises(SystemExit) as e:
+        main(["audit", CELLS[0], "--out", str(out), "--link-base", BASE + "/"])
+    assert e.value.code == 0
+    md = out.read_text()
+    targets = _targets(md)
+    assert targets and all(x.startswith(BASE + "/data/measured/") for x in targets)
+    f = _facts(t)
+    fid = "summary_tpot_median_high"
+    assert f"[{fid}]({BASE}/{f[fid]['file']}#L{f[fid]['lines'][0]})" in md
+    assert f"| link base | `{BASE}` |" in md
+    assert audit.validate_text(md, t) == []
+
+
+def test_links_must_agree_with_the_stated_link_base(tables):
+    t = tables[CELLS[0]]
+    md = audit.render(compliant_note(t), t, model="m", generated="2026-01-01",
+                      link_base=BASE)
+    assert audit.validate_text(md, t) == []
+    row = f"| link base | `{BASE}` |"
+    # The header names another base, or none, while the links keep this one.
+    for bad in (md.replace(row, "| link base | `https://example.org/x` |", 1),
+                md.replace(row, "| link base | repository root |", 1)):
+        assert "link must point" in reasons(audit.validate_text(bad, t))
+        assert "appendix does not match" in reasons(audit.validate_text(bad, t))
+    gone = audit.validate_text(md.replace(row + "\n", "", 1), t)
+    assert "link base exactly once" in reasons(gone)
+    # One body link rewritten to a path relative to some output folder.
+    f = _facts(t)
+    fid = "summary_tpot_median_high"
+    good = f"({BASE}/{f[fid]['file']}#L{f[fid]['lines'][0]})"
+    local = f"(../../{f[fid]['file']}#L{f[fid]['lines'][0]})"
+    assert "link must point" in reasons(audit.validate_text(md.replace(good, local, 1), t))
+
+
+def test_a_relative_link_in_the_appendix_is_rejected(tables):
+    t = tables[CELLS[0]]
+    md = _rendered(t)
+    first = _appendix_rows(md)[0]
+    bad = md.replace(first, first.replace("](", "](../../", 1), 1)
+    assert "appendix does not match" in reasons(audit.validate_text(bad, t))
+
+
+def test_link_base_usage_errors(tables, tmp_path):
+    facts = tmp_path / "facts.json"
+    facts.write_text(audit.dumps(tables[CELLS[0]]))
+    for argv in (["audit", CELLS[0], "--link-base", "https://x.org/a b"],
+                 ["audit", CELLS[0], "--link-base", "https://x.org/(a)"],
+                 ["audit", CELLS[0], "--link-base", ""],
+                 ["audit", CELLS[0], "--facts-only", "--link-base", BASE],
+                 ["audit", "--validate", str(facts), "--facts", str(facts),
+                  "--link-base", BASE]):
+        with pytest.raises(SystemExit) as e:
+            main(argv)
+        assert e.value.code == audit.EXIT_USAGE, argv
+
+
+# --------------------------------------------------------------------------
+# Records per configuration and the spread between repeated records
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_repeat_facts_match_an_independent_recomputation(cell, tables):
+    t = tables[cell]
+    f = _facts(t)
+    groups = _groups(t["file"])
+    counts = [len(rows) for _, rows in groups]
+    assert f["records_per_config_min"]["display"] == f"{min(counts)} records"
+    assert f["records_per_config_max"]["display"] == f"{max(counts)} records"
+    for metric, key in (("ttft", "measured_ttft_ms"), ("tpot", "measured_tpot_ms")):
+        spreads = []
+        for cfg, rows in groups:
+            if len(rows) > 1:
+                v = [r[key] for _, r in rows]
+                spreads.append(((max(v) - min(v)) / statistics.median(v), cfg))
+        widest, cfg = max(spreads, key=lambda s: s[0])
+        fact = f[f"spread_{metric}_widest"]
+        assert fact["display"] == expected_percent(widest), (fact["id"], widest)
+        assert fact["config"] == cfg and cfg in f
+        assert fact["lines"] == f[cfg]["lines"]
+        assert f[cfg]["display"] in fact["what"]  # it names its configuration
+        assert fact["kind"] == "derived" and fact["provenance"] == "measured"
+    for fid in ("records_per_config_min", "records_per_config_max",
+                "spread_ttft_widest", "spread_tpot_widest"):
+        assert _resolve(f[fid]), fid
+        assert fid not in t["required"]
+
+
+def test_records_per_config_names_the_extremes_when_they_differ(tmp_path):
+    """A synthetic cell where one configuration has a third record."""
+    src = ROOT / "data" / "measured"
+    entries = json.loads(MANIFEST.read_text())
+    entry = dict(next(e for e in entries if Path(e["file"]).stem == CELLS[0]))
+    lines = (ROOT / entry["file"]).read_text().splitlines()
+    extra = json.loads(lines[0])
+    extra["measured_ttft_ms"] *= 1.5
+    lines.append(json.dumps(extra))
+    cell = tmp_path / Path(entry["file"]).name
+    cell.write_text("\n".join(lines) + "\n")
+    entry["n"] = len(lines)
+    (tmp_path / "manifest.json").write_text(json.dumps([entry], indent=2))
+    assert src.exists()
+    t = audit.extract(str(cell))
+    f = _facts(t)
+    assert f["records_per_config_min"]["display"] == "2 records"
+    assert f["records_per_config_max"]["display"] == "3 records"
+    b, p_, o = (extra["batch"], extra["avg_prompt_tokens"], extra["avg_output_tokens"])
+    assert f["records_per_config_max"]["config"] == f"config_b{b}_p{p_}_o{o}"
+    assert f["spread_ttft_widest"]["config"] == f"config_b{b}_p{p_}_o{o}"
+    # When the two differ, the first median sentence must cite both.
+    note = compliant_note(t)
+    assert audit.validate(note, t) == []
+    only_min = note.replace(" to 3 records [records_per_config_max]", "", 1)
+    assert only_min != note
+    [prob] = audit.validate(only_min, t)
+    assert "records_per_config_max" in prob.reason
+
+
+def test_a_cell_with_no_repeats_says_so_and_has_no_spread(tmp_path):
+    entries = json.loads(MANIFEST.read_text())
+    entry = dict(next(e for e in entries if Path(e["file"]).stem == CELLS[0]))
+    seen, kept = set(), []
+    for ln in (ROOT / entry["file"]).read_text().splitlines():
+        r = json.loads(ln)
+        k = (r["batch"], r["avg_prompt_tokens"], r["avg_output_tokens"])
+        if k not in seen:
+            seen.add(k)
+            kept.append(ln)
+    cell = tmp_path / Path(entry["file"]).name
+    cell.write_text("\n".join(kept) + "\n")
+    entry["n"] = len(kept)
+    (tmp_path / "manifest.json").write_text(json.dumps([entry], indent=2))
+    f = _facts(audit.extract(str(cell)))
+    assert "spread_ttft_widest" not in f and "spread_tpot_widest" not in f
+    assert f["absent_repeats"]["kind"] == "absent"
+    assert f["records_per_config_max"]["display"] == "1 record"
+
+
+def test_the_instructions_govern_agreement_and_all_configuration_claims():
+    text = w.INSTRUCTIONS
+    agree = text.index("agreement between repeated records")
+    assert "spread_ttft_widest" in text[agree:] and "spread_tpot_widest" in text[agree:]
+    assert "A statement about all configurations may not rest on one example" in text
+    median = text.index('Where you first write the word "median"')
+    assert "records_per_config_min" in text[median:median + 300]
+    assert "records_per_config_max" in text[median:median + 300]
+    assert "absent_repeats" in text
+
+
+# --------------------------------------------------------------------------
+# The first "median" must carry the records per configuration
+# --------------------------------------------------------------------------
+
+
+def test_the_first_median_without_records_per_config_is_rejected(tables):
+    for cell in CELLS:
+        t = tables[cell]
+        f = _facts(t)
+        rpc = f"{f['records_per_config_min']['display']} [records_per_config_min]"
+        for variant in (0, 1):
+            note = compliant_note(t, variant)
+            assert audit.validate(note, t) == []
+            # Drop the count from the median sentence and move it to a later one.
+            cut = (note.replace(f", each holding {rpc},", "", 1) if variant == 0
+                   else note.replace(f", over {rpc} per configuration,", "", 1))
+            assert cut != note
+            moved = cut.replace("## Where this stops\n\n",
+                                f"## Where this stops\n\nEach configuration holds {rpc}. ",
+                                1)
+            for bad in (cut, moved):
+                problems = audit.validate(bad, t)
+                assert len(problems) == 1, reasons(problems)
+                [p] = problems
+                assert p.token.lower() == "median" and "records per configuration" in \
+                    p.reason
+                assert bad.splitlines()[p.line - 1][p.col - 1:].lower().startswith("median")
+
+
+def test_the_median_rule_ignores_ids_and_counts_any_case(tables):
+    t = tables[CELLS[0]]
+    f = _facts(t)
+    rpc = f"{f['records_per_config_min']['display']} [records_per_config_min]"
+    lo = f"{f['summary_ttft_median_low']['display']} [summary_ttft_median_low]"
+    # "median" inside a bracketed id is not a use of the word.
+    note = ("## What the run shows\n\nIt starts at " + lo + ". Medians are over "
+            + rpc + ".\n\n## What the run does not show\n\n## Where this stops\n")
+    assert not [p for p in audit.validate(note, t) if "records per" in p.reason]
+    bad = note.replace("Medians are over " + rpc, "MEDIANS are shown")
+    [p] = [p for p in audit.validate(bad, t) if "records per" in p.reason]
+    assert p.token == "MEDIANS"
+    # Either fact satisfies the rule when the two displays are equal.
+    either = note.replace("[records_per_config_min]", "[records_per_config_max]")
+    assert not [p for p in audit.validate(either, t) if "records per" in p.reason]
+
+
+def test_a_note_that_never_says_median_is_not_held_to_the_rule(tables):
+    t = tables[CELLS[0]]
+    note = compliant_note(t)
+    plain = re.sub(r"\b([Mm])edian\b ", "", note)
+    assert not re.search(r"\bmedian\b", re.sub(r"\[[^\]]*\]", "", plain), re.I)
+    assert not [p for p in audit.validate(plain, t) if "records per" in p.reason]
+
+
+# --------------------------------------------------------------------------
+# Exit criterion: one false figure, planted in 20 positions, rejected 20 of 20
+# --------------------------------------------------------------------------
+
+FALSE_FIGURE = "7.77 ms"
+
+
+def _plant_positions(note, n=20):
+    """n distinct offsets spread over the note, one after each chosen space.
+
+    Taken from the body of every section and never from a heading line, so
+    the plants land in prose, beside citations and in Unverified, and each
+    one tests the false figure alone.
+    """
+    heading = set()
+    for _, start, body in audit._sections(note):
+        heading |= set(range(start, body))
+    spaces = [i for i, ch in enumerate(note) if ch == " " and i not in heading]
+    step = len(spaces) / n
+    picked = [spaces[int(k * step)] + 1 for k in range(n)]
+    assert len(set(picked)) == n
+    return picked
+
+
+def test_exit_criterion_a_false_figure_in_20_positions_is_rejected_20_of_20(tables):
+    t = tables[CELLS[0]]
+    base = compliant_note(t)
+    assert FALSE_FIGURE not in {f["display"] for f in t["facts"]}
+    assert audit.validate(base, t) == []
+    assert audit.validate_text(audit.render(base, t, model="m", generated="d"), t) == []
+    positions = _plant_positions(base)
+    sections = set()
+    rejected = 0
+    for at in positions:
+        bad = base[:at] + FALSE_FIGURE + " " + base[at:]
+        line, col = bad.count("\n", 0, at) + 1, at - (bad.rfind("\n", 0, at) + 1) + 1
+        sections.add(next(h for h in reversed(audit._sections(bad)) if h[1] <= at)[0])
+        problems = audit.validate(bad, t)
+        hit = [p for p in problems if p.reason == "figure not supplied by a cited fact"
+               and (p.line, p.col) == (line, col) and p.token == "7.77"]
+        assert hit, (at, reasons(problems))
+        # The same plant in a rendered note is rejected too.
+        md = audit.render(bad, t, model="m", generated="d")
+        assert audit.validate_text(md, t), at
+        rejected += 1
+    assert rejected == 20
+    assert sections == set(audit.HEADINGS) | {audit.UNVERIFIED}
