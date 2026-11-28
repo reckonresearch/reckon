@@ -107,6 +107,7 @@ cost per compliant token is not high, it is undefined.
 | `berth versus` | self-host or API, on one axis |
 | `berth pilot` | one pass of the agent. Shadow by default |
 | `berth holdout` | check a holdout assignment before opening a period |
+| `berth audit` | a one-page note on one measured cell, every figure cited to its source line |
 
 ## Adaptive placement
 
@@ -162,6 +163,15 @@ The corpus grows by measurement. If you run a cell we have not,
 Six measured cells across five accelerators and two vendors are published in `data/measured/`: llama3-8b on L40S, H100 PCIe, H100 SXM, MI300X and A100 (bf16, three memory technologies, NVIDIA and AMD), plus qwen3-30b-a3b on A100. An H100 SXM fp8 variant is included alongside the bf16 cell.
 Everything else in the fleet is a spec-sheet prior, and every line the CLI
 prints says which.
+
+## Audit notes
+
+`berth audit <cell>` writes a one-page note on one measured cell. A model
+writes the prose; the tool supplies every figure, rejects any note that holds
+a figure no run produced, and requires the note to say what the run did not
+check. Each figure links to the record lines it was computed from. The facts
+table and the validator are standard library only; the model call needs the
+optional `audit` extra. See [docs/audit.md](docs/audit.md).
 
 ## When it is wrong
 

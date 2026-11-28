@@ -1,3 +1,31 @@
+## Unreleased
+
+**Added**
+
+- `berth audit`, a one-page audit note for one measured cell in
+  `data/measured`. The extractor builds a facts table from the cell file and
+  its manifest entry: record counts, configurations, the median, minimum and
+  maximum TTFT and TPOT per configuration rounded to three significant
+  figures, labels, and what the records cannot show. Every fact names its
+  source file and lines.
+- A validator that rejects any note holding a figure not written exactly as a
+  cited fact's display string, a number spelled as a word, a missing required
+  citation, an absent fact cited outside "What the run does not show", or a
+  digit under "Unverified". It never repairs a note.
+- The model call, behind a new optional `audit` extra and imported only inside
+  the function that makes it. One retry with the validator's errors; a second
+  rejection writes nothing and exits 1. The default model is
+  `claude-opus-5-5`, overridden by `BERTH_AUDIT_MODEL`.
+- `berth audit <cell> --facts-only` and `berth audit --validate NOTE --facts
+  FACTS`, which need no extra and no network.
+
+**Notes**
+
+- No sampling parameter is sent. The current model rejects `temperature`, so
+  the prose can vary between runs; the figures cannot, because only the
+  table's display strings pass the validator.
+- The core package still has no dependencies.
+
 ## v0.8.0
 
 The placement API, and a delivery path that was written and unreachable.
