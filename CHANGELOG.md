@@ -73,6 +73,12 @@
   rules out the optional labels (`label_source`, `label_precision`) and the
   record facts outside the required set (`schema`, `batch_sizes`,
   `prompt_tokens`, `output_tokens`). The instructions say it is enforced.
+- The tool-written header states that context instead: rows for schema,
+  source, precision, batch sizes, prompt tokens and output tokens, each its
+  fact's display string linked to its first source line with the fact id as
+  the link title. `--validate` requires each row exactly once and equal to
+  what the facts table produces. The instructions tell the model the header
+  states them, so the note should not restate them.
 - A test of the exit criterion: one false figure planted in 20 positions
   across every section of a compliant note is rejected 20 of 20, as a bare
   reply and as a rendered note.

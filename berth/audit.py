@@ -695,6 +695,27 @@ def _link_base_row(link_base):
             else "| link base | repository root |")
 
 
+# Context the note may not cite, stated by the tool instead: (row label, fact id).
+HEADER_FACTS = (("schema", "schema"), ("source", "label_source"),
+                ("precision", "label_precision"), ("batch sizes", "batch_sizes"),
+                ("prompt tokens", "prompt_tokens"), ("output tokens", "output_tokens"))
+
+
+def _md_text(text):
+    """Text safe inside a link label in a table cell."""
+    return re.sub(r"([\\\[\]|])", r"\\\1", text)
+
+
+def header_fact_rows(table, link_base=None):
+    """The header rows for HEADER_FACTS: each fact's display string, linked to
+    its first source line with the fact id as the link title, as in the
+    appendix."""
+    facts = {f["id"]: f for f in table["facts"]}
+    return [f'| {label} | [{_md_text(facts[fid]["display"])}]'
+            f'({_link(facts[fid], link_base)} "{fid}") |'
+            for label, fid in HEADER_FACTS]
+
+
 def _header(table, model, generated, link_base=None):
     where = (f"Links are prefixed with `{link_base.rstrip('/')}`." if link_base
              else "Links are relative to the repository root.")
@@ -710,6 +731,7 @@ def _header(table, model, generated, link_base=None):
         f"| model | `{model}` |",
         f"| generated | {generated} |",
         _link_base_row(link_base),
+        *header_fact_rows(table, link_base),
         "",
         "Every figure in the body is a cited row of the facts table, written exactly "
         f"as the table writes it. Each link opens the first source line. {where} "
@@ -836,6 +858,19 @@ def unrender(text, table, *, raw=False):
                                     "header must name the link base exactly once"))
         else:
             link_base = bases[0].group(1)
+        # The context rows: each label exactly once, exactly as the table
+        # writes it under the link base the header names.
+        for (label, _), want in zip(HEADER_FACTS, header_fact_rows(table, link_base),
+                                    strict=True):
+            rows = [(k, ln) for k, ln in enumerate(block) if ln.startswith(f"| {label} |")]
+            line0 = _pos(text, head[0])[0]
+            if len(rows) != 1:
+                problems.append(Problem(line0, 1, f"| {label} |",
+                                        f"header must have exactly one {label} row"))
+            elif rows[0][1] != want:
+                problems.append(Problem(line0 + rows[0][0], 1, rows[0][1][:80],
+                                        f"header {label} row does not match the facts "
+                                        f"table; expected {want!r}"))
     if appx:
         if text[appx[1]:].strip():
             problems.append(Problem(*_pos(text, appx[1]), text[appx[1]:].strip()[:40],

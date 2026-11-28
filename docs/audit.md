@@ -106,8 +106,10 @@ named by each required fact that has one. `audit.expected_citations(table)`
 returns it. The validator accepts no citation outside this set (rule 10), and
 rules 3 and 9 make it cite all of it, so two accepted notes on one cell cite
 the same facts however they are worded. The other facts stay in the table as
-context: the per-configuration figures are printed in the appendix, and the
-model may read the rest but not cite it.
+context, and the tool states them itself: the per-configuration figures in
+the appendix, and `schema`, `label_source`, `label_precision`,
+`batch_sizes`, `prompt_tokens` and `output_tokens` as rows of the header
+(see "The rendered note"). The model may read them but not cite them.
 
 ### 2. Writer (`berth/audit_writer.py`, behind the `audit` extra)
 
@@ -132,7 +134,11 @@ configuration fact of every configuration-bound fact in the same sentence,
 and to cite nothing beyond those: no other configuration fact and no
 per-configuration figure (ids beginning `ttft_` or `tpot_`), even to
 illustrate a point. The instructions say the validator enforces all three
-(rules 3, 9 and 10 below).
+(rules 3, 9 and 10 below). They also say the header already states the
+schema, source, precision, batch sizes, prompt tokens and output tokens, so
+the note should not restate them. That last point is advice: a restatement
+in words passes, and one with a digit in it is rejected by rule 1 like any
+other figure the note does not cite.
 
 The instructions also set three rules about repeated records:
 
@@ -259,7 +265,20 @@ On success the tool writes Markdown in three parts:
 
 - **Header**, between `<!-- berth-audit:header -->` markers: the cell, the
   file, the manifest `raw_md5`, the model identifier the API reported, the
-  generation date, and the link base.
+  generation date, the link base, and six context rows: schema, source,
+  precision, batch sizes, prompt tokens and output tokens. Each context row
+  is its fact's display string linked to the fact's first source line, with
+  the fact id as the link title, as in the appendix. Precision links to the
+  manifest, the others to the cell file. For `a100-80g_llama3-8b`:
+
+  ```
+  | schema | [schema 5](data/measured/a100-80g_llama3-8b.jsonl#L1 "schema") |
+  | source | [measured](data/measured/a100-80g_llama3-8b.jsonl#L1 "label_source") |
+  | precision | [bf16](data/measured/manifest.json#L10 "label_precision") |
+  | batch sizes | [1, 4, 8, 16, 32](data/measured/a100-80g_llama3-8b.jsonl#L1 "batch_sizes") |
+  | prompt tokens | [513, 2049, 7681 tokens](data/measured/a100-80g_llama3-8b.jsonl#L1 "prompt_tokens") |
+  | output tokens | [128, 256 tokens](data/measured/a100-80g_llama3-8b.jsonl#L1 "output_tokens") |
+  ```
 - **Body**, the model's note. Each fact id links to its source file and first
   line, and is followed by the fact's provenance label.
 - **Appendix**, between `<!-- berth-audit:appendix -->` markers, titled
@@ -288,7 +307,10 @@ changed id is rejected, and so is text after the appendix. A note with the
 appendix removed is rejected. A note with both the header and the appendix
 removed is also rejected, so stripping them can't pass a tampered note off as
 a raw one. The header must name this cell, file and `raw_md5`, and name the
-link base exactly once. Every link in the body must be exactly its fact's
+link base exactly once. It must hold each context row exactly once, equal to
+the row the facts table produces under that link base: a changed display, a
+moved or local link, a changed id, a missing or a duplicated row is rejected
+with the row's label and line. Every link in the body must be exactly its fact's
 file and first line under that base, so a path relative to some output
 folder is rejected. Every provenance label must be the fact's own.
 
@@ -346,7 +368,7 @@ batch 8, 2049 prompt tokens, 128 output tokens changed from `1.10 s` to
 
 ```
 $ berth audit --validate tampered-appendix.md --facts facts.json
-57:224: '[1.01 s](data/measured/a100-80g_llama3-8b.jsonl#L4 "ttft_median_b8_p2049_o128")': appendix does not match the facts table
+63:224: '[1.01 s](data/measured/a100-80g_llama3-8b.jsonl#L4 "ttft_median_b8_p2049_o128")': appendix does not match the facts table
 rejected: 1 problem(s) in tampered-appendix.md
 ```
 
@@ -375,7 +397,9 @@ facts, the records per configuration and the widest spreads from the raw
 lines. It also passes a compliant note for each cell and checks that the
 appendix holds every configuration. It rejects 20 of 20 planted false figures
 across five kinds of plant, and eleven kinds of tampering with a rendered
-note. For the exit criterion it plants one false figure (`7.77 ms`) in 20
+note. On all seven cells, with and without a link base, it checks that the
+header's context rows equal the facts' display strings and source lines,
+and it rejects six kinds of tampering with each row. For the exit criterion it plants one false figure (`7.77 ms`) in 20
 positions across every section of a compliant note and checks that each
 plant is rejected at its own line and column, as a bare reply and as a
 rendered note. It checks that links stay repository-relative when the note

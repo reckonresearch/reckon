@@ -1563,3 +1563,105 @@ def test_the_instructions_say_the_citation_set_is_enforced():
     rule = text.index("Cite nothing beyond the required ids")
     assert "The validator enforces this" in text[rule:]
     assert "rejects any citation outside that set" in text[rule:]
+
+
+# --------------------------------------------------------------------------
+# Context the note may not cite, stated in the tool-written header
+# --------------------------------------------------------------------------
+
+HEADER_ROWS = {"schema": "schema", "source": "label_source", "precision": "label_precision",
+               "batch sizes": "batch_sizes", "prompt tokens": "prompt_tokens",
+               "output tokens": "output_tokens"}
+_ROW_RE = re.compile(r'^\| ([a-z ]+) \| \[(.*)\]\(([^ )]+)#L(\d+) "([a-z_]+)"\) \|$')
+
+
+def _header_block(md):
+    return md[:md.index(audit._HEADER_END)].splitlines()
+
+
+@pytest.mark.parametrize("cell", CELLS)
+@pytest.mark.parametrize("base", [None, BASE])
+def test_the_header_states_the_context_rows_from_the_facts(cell, base, tables):
+    t = tables[cell]
+    f = _facts(t)
+    md = audit.render(compliant_note(t), t, model="m", generated="2026-01-01",
+                      link_base=base)
+    rows = {}
+    for ln in _header_block(md):
+        m = _ROW_RE.match(ln)
+        if m:
+            rows[m.group(1)] = m.groups()[1:]
+    assert set(rows) == set(HEADER_ROWS)
+    for label, fid in HEADER_ROWS.items():
+        text, target, line, title = rows[label]
+        fact = f[fid]
+        assert (text, title, int(line)) == (fact["display"], fid, fact["lines"][0])
+        assert target == (f"{base}/{fact['file']}" if base else fact["file"])
+        assert _resolve_any(fact), fid  # the display is what the source says
+    assert rows["precision"][1].endswith("manifest.json")
+    # Stated by the tool, so the note itself does not cite them.
+    for fid in HEADER_ROWS.values():
+        assert fid not in audit.expected_citations(t)
+        assert f"[{fid}]" not in compliant_note(t)
+    assert audit.validate_text(md, t) == []
+
+
+def _header_tamperings(t, md):
+    f = _facts(t)
+    out = {}
+    for label, fid in HEADER_ROWS.items():
+        row = next(ln for ln in _header_block(md) if ln.startswith(f"| {label} |"))
+        d = f[fid]["display"]
+        line = f[fid]["lines"][0]
+        out[(label, "changed display")] = md.replace(row, row.replace(f"[{d}]", f"[{d}x]", 1))
+        out[(label, "moved link")] = md.replace(row, row.replace(f"#L{line} ", "#L999 ", 1))
+        out[(label, "relabeled id")] = md.replace(row, row.replace(f'"{fid}"', '"schema_x"'))
+        out[(label, "local path")] = md.replace(row, row.replace("](", "](../../", 1))
+        out[(label, "removed")] = md.replace(row + "\n", "", 1)
+        out[(label, "duplicated")] = md.replace(row, row + "\n" + row, 1)
+    return out
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_a_tampered_header_row_is_rejected(cell, tables):
+    t = tables[cell]
+    md = _rendered(t)
+    assert audit.validate_text(md, t) == []
+    for (label, kind), bad in _header_tamperings(t, md).items():
+        assert bad != md, (label, kind)
+        problems = audit.validate_text(bad, t)
+        mine = [p for p in problems if f"{label} row" in p.reason]
+        assert problems == mine and len(mine) == 1, (label, kind, reasons(problems))
+        if kind in ("removed", "duplicated"):
+            assert mine[0].reason == f"header must have exactly one {label} row"
+        else:
+            assert "does not match the facts table" in mine[0].reason
+            assert bad.splitlines()[mine[0].line - 1].startswith(f"| {label} |")
+
+
+def test_header_rows_follow_the_link_base(tables):
+    t = tables[CELLS[0]]
+    md = audit.render(compliant_note(t), t, model="m", generated="d", link_base=BASE)
+    # Name another base in the header: the context rows no longer match it.
+    bad = md.replace(f"| link base | `{BASE}` |", "| link base | repository root |", 1)
+    labels = {p.reason.split(" row")[0].removeprefix("header ")
+              for p in audit.validate_text(bad, t) if " row " in p.reason}
+    assert labels == set(HEADER_ROWS)
+
+
+def test_header_rows_escape_markdown_in_a_display():
+    t = audit.extract(CELLS[0])
+    for x in t["facts"]:
+        if x["id"] == "label_precision":
+            x["display"] = "bf16 | [odd]"
+    row = next(r for r in audit.header_fact_rows(t) if r.startswith("| precision |"))
+    assert r"[bf16 \| \[odd\]](" in row
+
+
+def test_the_instructions_say_the_header_states_the_context():
+    text = w.INSTRUCTIONS
+    at = text.index("The tool writes a header above your note")
+    rule = text[at:at + 300]
+    for word in ("schema", "source", "precision", "batch sizes", "prompt tokens",
+                 "output tokens", "Do not restate them"):
+        assert word in rule, word
