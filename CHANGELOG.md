@@ -31,6 +31,15 @@
   default model is `claude-opus-5-5`, overridden by `BERTH_AUDIT_MODEL`.
 - `berth audit <cell> --facts-only` and `berth audit --validate NOTE --facts
   FACTS`, which need no extra and no network.
+- The instructions state the number-word rule before the model writes: never
+  spell a number as a word and never count items in prose. They list every
+  rejected word and give an example ("The records do not show the
+  following.", not "The records do not show three things."). A live run on
+  `a100-80g_llama3-8b` was rejected on both attempts for writing "three".
+- `--save-rejected PATH`. When the final attempt is rejected, the model's last
+  raw reply and the validator's problems are written to PATH under a first
+  line that reads `REJECTED, not a valid note`. Nothing is written there
+  otherwise.
 
 **Notes**
 

@@ -382,7 +382,8 @@ def cmd_audit(args):
         raise SystemExit(audit.EXIT_USAGE)
 
     if args.validate:
-        if not args.facts or args.cell or args.facts_only or args.out:
+        if (not args.facts or args.cell or args.facts_only or args.out
+                or args.save_rejected):
             usage("usage: berth audit --validate NOTE --facts FACTS [--raw]")
         table = _json.loads(Path(args.facts).read_text())
         problems = audit.validate_text(Path(args.validate).read_text(), table,
@@ -405,8 +406,13 @@ def cmd_audit(args):
     except audit.AuditError as e:
         usage(f"berth audit: {e}")
     if args.facts_only:
+        if args.save_rejected:
+            usage("--save-rejected applies only when writing a note")
         sys.stdout.write(audit.dumps(table))
         raise SystemExit(audit.EXIT_OK)
+    if (args.save_rejected and args.out
+            and Path(args.save_rejected).resolve() == Path(args.out).resolve()):
+        usage("--save-rejected and --out must be different paths")
 
     from berth import audit_writer as w
     try:
@@ -415,7 +421,11 @@ def cmd_audit(args):
         for prob in e.problems:
             print(prob, file=sys.stderr)
         print(f"rejected: the model's note failed validation {e.attempts} times. "
-              f"Nothing was written.", file=sys.stderr)
+              f"No note was written.", file=sys.stderr)
+        if args.save_rejected:
+            Path(args.save_rejected).write_text(w.rejected_report(e, table))
+            print(f"saved the last raw reply and its problems to {args.save_rejected}",
+                  file=sys.stderr)
         raise SystemExit(audit.EXIT_REJECTED) from None
     except (w.MissingExtra, w.ModelError) as e:
         print(e, file=sys.stderr)
@@ -530,6 +540,10 @@ def build_parser():
     au.add_argument("--raw", action="store_true",
                     help="with --validate: NOTE is a bare model reply, with no header "
                          "or appendix. Without it, both must be present and match.")
+    au.add_argument("--save-rejected", metavar="PATH",
+                    help="if the final attempt is rejected, write the model's last raw "
+                         "reply and the validator's problems to PATH, marked as "
+                         "rejected. Nothing is written there otherwise.")
     au.set_defaults(func=cmd_audit)
 
     ls = sub.add_parser("list", help="list known silicon and models with provenance")

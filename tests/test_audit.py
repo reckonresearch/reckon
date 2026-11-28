@@ -854,6 +854,10 @@ def test_importing_the_writer_does_not_import_the_client(monkeypatch):
         return real(name, *a, **k)
 
     monkeypatch.setattr(builtins, "__import__", blocked)
+    # Re-importing rebinds berth.audit_writer to a fresh module. Restore the
+    # package attribute afterwards, or later tests patch a stale module.
+    import berth
+    monkeypatch.setattr(berth, "audit_writer", berth.audit_writer)
     monkeypatch.delitem(sys.modules, "berth.audit_writer", raising=False)
     import importlib
     mod = importlib.import_module("berth.audit_writer")
@@ -865,3 +869,116 @@ def test_no_em_dashes_in_the_feature():
     for p in ("berth/audit.py", "berth/audit_writer.py", "tests/test_audit.py",
               "docs/audit.md"):
         assert chr(0x2014) not in (ROOT / p).read_text(), p
+
+
+# --------------------------------------------------------------------------
+# Number words: stated before the model writes, and a record of a failure
+# --------------------------------------------------------------------------
+
+
+def test_the_instructions_state_the_number_word_rule_before_the_note_rules():
+    text = w.INSTRUCTIONS
+    rule = text.index("never spell a number as a word")
+    assert "never count items in prose" in text
+    assert rule < text.index("The note is a reading") < text.index("Write at most")
+    listed = text[rule:text.index("The note is a reading")]
+    for word in audit.NUMBER_WORDS:
+        assert re.search(rf"\b{word}\b", listed), word
+    assert not re.search(r"\bone,", listed)  # "one" is allowed, so it is not listed
+    assert 'Write "The records do not show the following."' in listed
+    assert 'not "The records do not show three things."' in listed
+
+
+def test_the_instruction_example_matches_the_validator(tables):
+    """The sentence the instructions forbid is rejected; the one they give passes."""
+    t = tables[CELLS[0]]
+    base = compliant_note(t)
+    anchor = "## What the run does not show\n\n"
+    good = base.replace(anchor, anchor + "The records do not show the following. ", 1)
+    bad = base.replace(anchor, anchor + "The records do not show three things. ", 1)
+    assert audit.validate(good, t) == []
+    [p] = audit.validate(bad, t)
+    assert p.token == "three" and "number written as a word" in p.reason
+
+
+def test_the_live_failure_is_rejected_and_its_fix_passes(tables):
+    """The reported rejection: a count spelled out under the absent-facts section."""
+    t = tables[CELLS[0]]
+    base = compliant_note(t)
+    sentence = "The records leave three things open: "
+    anchor = "## What the run does not show\n\n"
+    bad = base.replace(anchor, anchor + sentence, 1)
+    assert [p.token for p in audit.validate(bad, t)] == ["three"]
+    fixed = bad.replace(sentence, "The records leave the following open: ")
+    assert audit.validate(fixed, t) == []
+
+
+def _bad_reply(t, word):
+    anchor = "## What the run does not show\n\n"
+    return compliant_note(t).replace(anchor, anchor + f"There are {word} gaps. ", 1)
+
+
+def test_save_rejected_writes_the_last_raw_reply_and_its_problems(
+        tables, monkeypatch, tmp_path, capsys):
+    t = tables[CELLS[0]]
+    first, last = _bad_reply(t, "three"), _bad_reply(t, "two")
+    monkeypatch.setattr(w, "anthropic_call", lambda model: stub(first, last))
+    out, saved = tmp_path / "note.md", tmp_path / "rejected.txt"
+    with pytest.raises(SystemExit) as e:
+        main(["audit", CELLS[0], "--out", str(out), "--save-rejected", str(saved)])
+    assert e.value.code == audit.EXIT_REJECTED
+    assert not out.exists()
+    text = saved.read_text()
+    assert text.splitlines()[0] == "REJECTED, not a valid note"
+    assert f"cell: {t['cell']}" in text and "model: stub-model" in text
+    assert "attempts: 2" in text
+    # The problems of the last attempt, and the last reply exactly as sent.
+    assert "'two': number written as a word" in text
+    assert "'three'" not in text
+    assert text.endswith(last.rstrip("\n") + "\n")
+    assert str(saved) in capsys.readouterr().err
+
+
+def test_a_saved_rejection_never_passes_validation(tables, monkeypatch, tmp_path):
+    t = tables[CELLS[0]]
+    bad = _bad_reply(t, "three")
+    monkeypatch.setattr(w, "anthropic_call", lambda model: stub(bad))
+    saved = tmp_path / "rejected.txt"
+    with pytest.raises(SystemExit):
+        main(["audit", CELLS[0], "--save-rejected", str(saved)])
+    text = saved.read_text()
+    assert audit.validate_text(text, t)
+    assert audit.validate_text(text, t, raw=True)
+
+
+def test_save_rejected_writes_nothing_on_success(tables, monkeypatch, tmp_path):
+    t = tables[CELLS[0]]
+    monkeypatch.setattr(w, "anthropic_call",
+                        lambda model: stub(_bad_reply(t, "three"), compliant_note(t)))
+    out, saved = tmp_path / "note.md", tmp_path / "rejected.txt"
+    with pytest.raises(SystemExit) as e:
+        main(["audit", CELLS[0], "--out", str(out), "--save-rejected", str(saved)])
+    assert e.value.code == 0 and out.exists()
+    assert not saved.exists()  # a rejected first attempt is not a final failure
+
+
+def test_save_rejected_writes_nothing_when_no_model_was_called(monkeypatch, tmp_path):
+    saved = tmp_path / "rejected.txt"
+    monkeypatch.setitem(sys.modules, "anthropic", None)
+    with pytest.raises(SystemExit) as e:
+        main(["audit", CELLS[0], "--save-rejected", str(saved)])
+    assert e.value.code == audit.EXIT_NO_EXTRA and not saved.exists()
+
+
+def test_save_rejected_usage_errors(tables, tmp_path):
+    saved = tmp_path / "rejected.txt"
+    facts = tmp_path / "facts.json"
+    facts.write_text(audit.dumps(tables[CELLS[0]]))
+    for argv in (["audit", CELLS[0], "--facts-only", "--save-rejected", str(saved)],
+                 ["audit", "--validate", str(facts), "--facts", str(facts),
+                  "--save-rejected", str(saved)],
+                 ["audit", CELLS[0], "--out", str(saved), "--save-rejected", str(saved)]):
+        with pytest.raises(SystemExit) as e:
+            main(argv)
+        assert e.value.code == audit.EXIT_USAGE, argv
+    assert not saved.exists()

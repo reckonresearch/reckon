@@ -27,6 +27,7 @@ from berth.audit import (
     EXIT_REJECTED,
     HEADINGS,
     MAX_WORDS,
+    NUMBER_WORDS,
     UNVERIFIED,
     validate,
 )
@@ -44,6 +45,15 @@ corpus. The reader is a person deciding whether to trust the run. The user \
 message is the facts table for that cell, as JSON. It is the only source you \
 have. Each fact has an id, a kind (record, derived, label or absent), a \
 display string, a unit, and a description in "what".
+
+Before you write anything, know this rule, which the validator enforces \
+without exception: never spell a number as a word, and never count items in \
+prose. Every figure in \
+the note must come from the table as a cited display string, and a count you \
+make yourself is a figure the table did not supply. These words are rejected \
+wherever they appear, in any case: {", ".join(NUMBER_WORDS)}. Write "The \
+records do not show the following." and not "The records do not show three \
+things." The word "one" is allowed.
 
 The note is a reading of the cell, not a listing of it. State what was \
 measured and on what: the record count, the silicon, the model, and how the \
@@ -91,10 +101,14 @@ class MissingKey(ModelError):
 
 
 class Rejected(Exception):
-    def __init__(self, problems, attempts):
+    """Every attempt failed. Carries the last raw reply, unedited, for diagnosis."""
+
+    def __init__(self, problems, attempts, text="", model_id=""):
         super().__init__(f"note rejected after {attempts} attempts")
         self.problems = problems
         self.attempts = attempts
+        self.text = text
+        self.model_id = model_id
 
 
 def request_for(table, errors=None):
@@ -154,7 +168,7 @@ def write(table, call, *, retries=1):
     stub; the command passes anthropic_call(model).
     """
     errors = None
-    problems = []
+    problems, text, model_id = [], "", ""
     attempts = retries + 1
     for _ in range(attempts):
         system, user = request_for(table, errors)
@@ -163,7 +177,30 @@ def write(table, call, *, retries=1):
         if not problems:
             return text, model_id
         errors = [str(p) for p in problems]
-    raise Rejected(problems, attempts)
+    raise Rejected(problems, attempts, text, model_id)
+
+
+REJECTED_MARK = "REJECTED, not a valid note"
+
+
+def rejected_report(exc, table):
+    """The text --save-rejected writes: a marked, unrepaired record of a failure.
+
+    The first line marks it as rejected, so nobody mistakes it for a note, and
+    it fails --validate whether or not --raw is passed.
+    """
+    lines = [REJECTED_MARK,
+             f"cell: {table['cell']}",
+             f"model: {exc.model_id}",
+             f"attempts: {exc.attempts}",
+             "",
+             "validator problems on the last attempt (line:column in the reply below):",
+             *[f"  {p}" for p in exc.problems],
+             "",
+             f"last model reply (attempt {exc.attempts}), unedited:",
+             "",
+             exc.text]
+    return "\n".join(lines).rstrip("\n") + "\n"
 
 
 def resolve_model():

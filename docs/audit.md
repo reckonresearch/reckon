@@ -13,6 +13,7 @@ fitted. The note describes measured records and nothing else.
 ```
 berth audit <cell>                               write a note (needs the audit extra and a key)
 berth audit <cell> --out PATH                    write the note to PATH
+berth audit <cell> --save-rejected PATH          on a final rejection, keep the last reply
 berth audit <cell> --facts-only                  print the facts table
 berth audit --validate NOTE --facts FACTS        check a rendered note
 berth audit --validate NOTE --facts FACTS --raw  check a bare model reply
@@ -99,6 +100,12 @@ records do not show, and say where the note stops. It may cite optional facts
 to illustrate a point but should not list them all, because the tool appends
 every configuration.
 
+Before any other instruction about content, the instructions state the rule
+that a spelled-out count breaks: never spell a number as a word, and never
+count items in prose. They list every rejected word (the same list the
+validator uses, see rule 2 below) and give an example: write "The records do
+not show the following." and not "The records do not show three things."
+
 The note has at most 300 words in three sections titled exactly **What the
 run shows**, **What the run does not show** and **Where this stops**. Every
 figure must be written as its display string, followed at once by its fact
@@ -145,7 +152,34 @@ them hold:
 On rejection the command prints each offending token with its line and
 column, and exits 1. It never repairs a note. When writing, one retry is
 allowed with the validator's errors appended to the instructions. If the
-second note also fails, nothing is written and the command exits 1.
+second note also fails, no note is written and the command exits 1.
+
+### Keeping a rejected reply
+
+`--save-rejected PATH` keeps the evidence of a final failure without letting
+it pass as a note. When the last attempt is rejected, the tool writes to PATH:
+
+```
+REJECTED, not a valid note
+cell: a100-80g_llama3-8b
+model: <model identifier the API reported>
+attempts: 2
+
+validator problems on the last attempt (line:column in the reply below):
+  9:11: 'three': number written as a word; use a cited display string
+
+last model reply (attempt 2), unedited:
+
+## What the run shows
+...
+```
+
+The reply is the model's last reply exactly as received, not repaired. The
+first line means the file fails `--validate` with or without `--raw`. Nothing
+is written to PATH when a note is written (even when the first attempt was
+rejected and the retry passed), or when no model was called because the extra
+or the key is missing. PATH must differ from `--out`, and the option is a
+usage error with `--facts-only` or `--validate`.
 
 ## The rendered note
 
@@ -247,4 +281,8 @@ is a stub. For all seven cells it recomputes every median, and the four
 summary facts, from the raw lines. It also passes a compliant note for each
 cell and checks that the appendix holds every configuration. It rejects 20
 of 20 planted false figures across five kinds of plant, and eleven kinds of
-tampering with a rendered note.
+tampering with a rendered note. It checks that the instructions state the
+number-word rule before the note rules and list every rejected word, that
+the forbidden example is rejected and the given one passes, and that
+`--save-rejected` writes the last reply and its problems only on a final
+rejection.

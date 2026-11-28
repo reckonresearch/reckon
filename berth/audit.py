@@ -46,14 +46,14 @@ DEFAULT_MEASURED = Path("data") / "measured"
 # looks at digits lets it through. Kept to words that are figures in every
 # reading; ordinals are left out because "second" is also a unit, and "one"
 # because "one configuration" and "no one" are ordinary prose.
-_NUMBER_WORDS = (
+NUMBER_WORDS = tuple((
     "zero two three four five six seven eight nine ten eleven twelve "
     "thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty "
     "thirty forty fifty sixty seventy eighty ninety hundred hundreds thousand "
     "thousands million millions billion dozen dozens half halves twice double "
     "doubled triple tripled quadruple percent percentage"
-).split()
-_NUMBER_WORD_RE = re.compile(r"\b(" + "|".join(_NUMBER_WORDS) + r")\b", re.IGNORECASE)
+).split())
+_NUMBER_WORD_RE = re.compile(r"\b(" + "|".join(NUMBER_WORDS) + r")\b", re.IGNORECASE)
 
 _CITE_RE = re.compile(r"\[([^\[\]\n]*)\]")
 _HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$")
