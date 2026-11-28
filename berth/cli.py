@@ -383,19 +383,23 @@ def cmd_audit(args):
 
     if args.validate:
         if not args.facts or args.cell or args.facts_only or args.out:
-            usage("usage: berth audit --validate NOTE --facts FACTS")
+            usage("usage: berth audit --validate NOTE --facts FACTS [--raw]")
         table = _json.loads(Path(args.facts).read_text())
-        problems = audit.validate_text(Path(args.validate).read_text(), table)
+        problems = audit.validate_text(Path(args.validate).read_text(), table,
+                                       raw=args.raw)
         for prob in problems:
             print(prob)
         if problems:
             print(f"rejected: {len(problems)} problem(s) in {args.validate}")
             raise SystemExit(audit.EXIT_REJECTED)
-        print(f"accepted: {args.validate} against the facts for {table['cell']}")
+        kind = "bare model reply" if args.raw else "rendered note"
+        print(f"accepted: {args.validate} ({kind}) against the facts for {table['cell']}")
         raise SystemExit(audit.EXIT_OK)
 
     if not args.cell:
         usage("usage: berth audit <cell> [--facts-only | --out PATH]")
+    if args.raw:
+        usage("--raw applies only with --validate")
     try:
         table = audit.extract(args.cell)
     except audit.AuditError as e:
@@ -523,6 +527,9 @@ def build_parser():
                     help="check NOTE against --facts and exit. No extra, no network.")
     au.add_argument("--facts", metavar="FACTS",
                     help="facts table JSON, as printed by --facts-only")
+    au.add_argument("--raw", action="store_true",
+                    help="with --validate: NOTE is a bare model reply, with no header "
+                         "or appendix. Without it, both must be present and match.")
     au.set_defaults(func=cmd_audit)
 
     ls = sub.add_parser("list", help="list known silicon and models with provenance")

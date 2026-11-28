@@ -9,6 +9,7 @@ the audit extra; the model is a stub.
 import ast
 import builtins
 import json
+import re
 import socket
 import statistics
 import subprocess
@@ -40,41 +41,76 @@ def tables():
     return {c: audit.extract(c) for c in CELLS}
 
 
+def expected_display(ms):
+    """The display rule, written independently of berth.audit.
+
+    "%#.3g" keeps trailing zeros; the trailing point it leaves on a
+    three-digit integer is dropped. Seconds from 1000 ms, judged after
+    rounding.
+    """
+    def g(x):
+        out = f"{x:#.3g}"
+        assert "e" not in out, out
+        return out.rstrip(".")
+    if float(f"{ms:.3g}") >= 1000:
+        return f"{g(ms / 1000)} s"
+    return f"{g(ms)} ms"
+
+
 def _facts(t):
     return {f["id"]: f for f in t["facts"]}
 
 
+SUMMARY = ("summary_ttft_median_low", "summary_ttft_median_high",
+           "summary_tpot_median_low", "summary_tpot_median_high")
+
+
 def compliant_note(t, variant=0):
-    """A reply that follows the instructions, as a well-behaved model would."""
+    """A reply that follows the instructions, as a well-behaved model would.
+
+    It reads the cell rather than listing it: what was measured and on what,
+    the range from the summary facts, one optional figure for illustration,
+    what the records do not show, and where the note stops. Both variants
+    cite the same facts in different words.
+    """
     f = _facts(t)
 
     def c(i):
         return f"{f[i]['display']} [{i}]"
 
-    ttft = [i for i in t["required"] if i.startswith("ttft_median_")]
-    tpot = [i for i in t["required"] if i.startswith("tpot_median_")]
+    tl, th, pl, ph = SUMMARY
+    configs = [x["id"] for x in t["facts"] if x["id"].startswith("config_")]
+    mid = configs[len(configs) // 2]
+    mid_ttft = "ttft_median_" + mid[len("config_"):]
     absent = [x["id"] for x in t["facts"] if x["kind"] == "absent"]
     if variant == 0:
-        intro = (f"The cell holds {c('record_count')} at {c('schema')} from "
-                 f"{c('label_silicon')} running {c('label_model')} in "
-                 f"{c('label_precision')}. Records are {c('label_source')}; silicon "
-                 f"is {c('label_silicon_provenance')}. Batch sizes {c('batch_sizes')}, "
-                 f"prompts {c('prompt_tokens')}, outputs {c('output_tokens')}.")
+        shows = [
+            f"The cell holds {c('record_count')} of {c('label_model')} on "
+            f"{c('label_silicon')}, whose identity was {c('label_silicon_provenance')}.",
+            "",
+            f"Across configurations, median time to first token runs from {c(tl)} at "
+            f"{c(f[tl]['config'])} to {c(th)} at {c(f[th]['config'])}. Median time per "
+            f"output token runs from {c(pl)} at {c(f[pl]['config'])} to {c(ph)} at "
+            f"{c(f[ph]['config'])}. In between, {c(mid)} gives a median time to first "
+            f"token of {c(mid_ttft)}.",
+        ]
         stops = (f"It covers the file whose source hash was {c('label_raw_md5')} "
                  f"and no other run, silicon or serving setting.")
         unverified = "Time to first token seems to grow with prompt length here."
     else:
-        intro = (f"{c('label_model')} on {c('label_silicon')} "
-                 f"({c('label_silicon_provenance')}, {c('label_source')}): "
-                 f"{c('record_count')}, {c('schema')}, precision {c('label_precision')}, "
-                 f"batch {c('batch_sizes')}, {c('prompt_tokens')} in, "
-                 f"{c('output_tokens')} out.")
+        shows = [
+            f"Measured: {c('label_model')} on {c('label_silicon')} "
+            f"({c('label_silicon_provenance')}), {c('record_count')}.",
+            "",
+            f"Median TTFT spans {c(tl)} ({c(f[tl]['config'])}) to {c(th)} "
+            f"({c(f[th]['config'])}); median TPOT spans {c(pl)} ({c(f[pl]['config'])}) "
+            f"to {c(ph)} ({c(f[ph]['config'])}). For one middle point, {c(mid)}, "
+            f"median TTFT is {c(mid_ttft)}.",
+        ]
         stops = f"Nothing beyond the run with hash {c('label_raw_md5')}."
         unverified = "Larger batches look slower per token."
     parts = [
-        "## What the run shows", "", intro, "",
-        "Median TTFT by configuration: " + ", ".join(c(i) for i in ttft) + ".", "",
-        "Median TPOT by configuration: " + ", ".join(c(i) for i in tpot) + ".", "",
+        "## What the run shows", "", *shows, "",
         "## What the run does not show", "",
         " ".join(f"{f[i]['display'][0].upper()}{f[i]['display'][1:]} [{i}]."
                  for i in absent), "",
@@ -118,9 +154,8 @@ def test_derived_medians_match_an_independent_recomputation(cell, tables):
         for metric, key in (("ttft", "measured_ttft_ms"), ("tpot", "measured_tpot_ms")):
             fact = f[f"{metric}_median_b{b}_p{p}_o{o}"]
             m = statistics.median(r[key] for _, r in rows)
-            number, unit = fact["display"].split(" ")
-            assert unit == "ms" and fact["unit"] == "ms"
-            assert float(number) == float(f"{m:.3g}"), (fact["id"], number, m)
+            assert fact["display"] == expected_display(m), (fact["id"], m)
+            assert fact["unit"] == fact["display"].split(" ")[1]
             assert fact["lines"] == [n for n, _ in rows]
             assert fact["kind"] == "derived" and fact["provenance"] == "measured"
 
@@ -142,8 +177,9 @@ def test_facts_table_shape(cell, tables):
     for f in t["facts"]:
         if f["kind"] == "absent":
             assert not any(ch.isdigit() for ch in f["display"])
-    medians = {i for i in ids if "_median_" in i}
-    assert set(t["required"]) == absent | medians
+    assert set(t["required"]) == absent | set(SUMMARY) | {
+        "record_count", "label_silicon", "label_model", "label_silicon_provenance",
+        "label_raw_md5"}
     assert _facts(t)["label_raw_md5"]["display"] == entry["raw_md5"]
 
 
@@ -172,6 +208,52 @@ def test_sig3():
     assert audit.sig3(0.0123456) == "0.0123"
 
 
+def test_display_rule():
+    assert audit.fmt_ms(11000.4) == ("11.0 s", "s")
+    assert audit.fmt_ms(1720.6) == ("1.72 s", "s")
+    assert audit.fmt_ms(1000.0) == ("1.00 s", "s")
+    assert audit.fmt_ms(999.6) == ("1.00 s", "s")   # rounds to 1000 ms, so seconds
+    assert audit.fmt_ms(999.4) == ("999 ms", "ms")
+    assert audit.fmt_ms(12.0) == ("12.0 ms", "ms")
+    assert audit.fmt_ms(185.2) == ("185 ms", "ms")
+    for v in (0.5, 7.0, 99.96, 101.0, 999.4, 999.6, 1000.0, 10949.9, 11000.4):
+        assert audit.fmt_ms(v)[0] == expected_display(v), v
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_every_timing_shows_three_figures(cell, tables):
+    for f in tables[cell]["facts"]:
+        if f["kind"] != "derived":
+            continue
+        number, unit = f["display"].split(" ")
+        assert unit in ("ms", "s") and f["unit"] == unit
+        assert len(number.replace(".", "").lstrip("0")) == 3, f["display"]
+        assert unit == "s" or float(number) < 1000
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_summary_facts_are_the_extremes_of_the_raw_medians(cell, tables):
+    t = tables[cell]
+    f = _facts(t)
+    groups = {}
+    for n, ln in enumerate((ROOT / t["file"]).read_text().splitlines(), start=1):
+        r = json.loads(ln)
+        groups.setdefault((r["batch"], r["avg_prompt_tokens"], r["avg_output_tokens"]),
+                          []).append((n, r))
+    for metric, key in (("ttft", "measured_ttft_ms"), ("tpot", "measured_tpot_ms")):
+        meds = sorted((statistics.median(r[key] for _, r in rows), cfg, [n for n, _ in rows])
+                      for cfg, rows in groups.items())
+        for end, (value, (b, p, o), lines) in (("low", meds[0]), ("high", meds[-1])):
+            fact = f[f"summary_{metric}_median_{end}"]
+            suffix = f"b{b}_p{p}_o{o}"
+            assert fact["display"] == expected_display(value), (fact["id"], value)
+            assert fact["lines"] == lines
+            assert fact["config"] == f"config_{suffix}" and fact["config"] in f
+            assert fact["selects"] == f"{metric}_median_{suffix}"
+            assert fact["display"] == f[fact["selects"]]["display"]
+            assert fact["kind"] == "derived" and fact["provenance"] == "measured"
+
+
 # --------------------------------------------------------------------------
 # A note that follows the instructions
 # --------------------------------------------------------------------------
@@ -182,12 +264,24 @@ def _resolve(fact):
     lines = (ROOT / fact["file"]).read_text().splitlines()
     picked = [lines[n - 1] for n in fact["lines"]]
     fid = fact["id"]
+    if fid.startswith("summary_"):
+        _, metric, _, end = fid.split("_")
+        key = {"ttft": "measured_ttft_ms", "tpot": "measured_tpot_ms"}[metric]
+        groups = {}
+        for n, ln in enumerate(lines, start=1):
+            r = json.loads(ln)
+            groups.setdefault((r["batch"], r["avg_prompt_tokens"],
+                               r["avg_output_tokens"]), []).append((n, r[key]))
+        meds = [(statistics.median(v for _, v in rows), [n for n, _ in rows])
+                for rows in groups.values()]
+        value, at = (min if end == "low" else max)(meds, key=lambda m: m[0])
+        return fact["display"] == expected_display(value) and fact["lines"] == at
     if fact["kind"] == "derived":
         metric, stat = fid.split("_")[:2]
         key = {"ttft": "measured_ttft_ms", "tpot": "measured_tpot_ms"}[metric]
         vals = [json.loads(x)[key] for x in picked]
         v = {"median": statistics.median, "min": min, "max": max}[stat](vals)
-        return float(fact["display"].split()[0]) == float(f"{v:.3g}")
+        return fact["display"] == expected_display(v)
     rs = [json.loads(x) for x in picked]
     if fid == "record_count":
         return fact["display"] == f"{len(rs)} records"
@@ -266,7 +360,7 @@ def test_two_validated_notes_cite_the_same_ids(tables):
 
 def _changed_digit(t, k):
     f = _facts(t)
-    fid = [i for i in t["required"] if "_median_" in i][k]
+    fid = SUMMARY[k]
     d = f[fid]["display"]
     pos = max(i for i, ch in enumerate(d) if ch.isdigit())
     new = d[:pos] + str((int(d[pos]) + 1) % 10) + d[pos + 1:]
@@ -284,7 +378,7 @@ def _no_id(t, k):
 
 def _wrong_id(t, k):
     f = _facts(t)
-    meds = [i for i in t["required"] if i.startswith("ttft_median_")]
+    meds = [i for i in _facts(t) if i.startswith("ttft_median_")]
     a = meds[k]
     b = next(i for i in meds if f[i]["display"] != f[a]["display"] and i != a)
     sentence = f" Also {f[a]['display']} [{b}]."
@@ -374,10 +468,19 @@ def test_a_spelled_out_number_is_rejected(tables):
     assert "number written as a word" in reasons(audit.validate(note, t))
 
 
+def test_one_is_prose_and_two_is_a_figure(tables):
+    t = tables[CELLS[0]]
+    ok = compliant_note(t).replace("## Where this stops",
+                                   "No one recorded power.\n\n## Where this stops")
+    assert audit.validate(ok, t) == []
+    bad = ok.replace("No one recorded power.", "Two records per configuration.")
+    assert "number written as a word" in reasons(audit.validate(bad, t))
+
+
 def test_a_neighbouring_digit_cannot_extend_a_cited_figure(tables):
     t = tables[CELLS[0]]
     f = _facts(t)
-    fid = t["required"][-1]
+    fid = "summary_tpot_median_high"
     d = f[fid]["display"]
     note = compliant_note(t).replace(f"{d} [{fid}]", f"1{d} [{fid}]", 1)
     assert audit.validate(note, t)
@@ -553,7 +656,7 @@ def test_render_links_every_citation_and_labels_provenance(tables):
     for s in (t["cell"], t["raw_md5"], "`m`", "2026-01-01"):
         assert s in head
     f = _facts(t)
-    fid = t["required"][-1]
+    fid = "summary_tpot_median_high"
     assert (f"{f[fid]['display']} [{fid}]({f[fid]['file']}#L{f[fid]['lines'][0]}) "
             f"(measured)") in md
     assert "[absent_power](data/measured/a100-80g_llama3-8b.jsonl#L1)." in md
@@ -564,12 +667,119 @@ def test_a_tampered_rendered_note_is_rejected(tables):
     t = tables[CELLS[0]]
     md = audit.render(compliant_note(t), t, model="m", generated="2026-01-01")
     f = _facts(t)
-    fid = t["required"][-1]
+    fid = "summary_tpot_median_high"
     good = f"({f[fid]['file']}#L{f[fid]['lines'][0]})"
     assert "link must point" in reasons(
         audit.validate_text(md.replace(good, "(elsewhere.jsonl#L9)", 1), t))
     assert "missing provenance" in reasons(
         audit.validate_text(md.replace(good + " (measured)", good, 1), t))
+
+
+def _rendered(t):
+    return audit.render(compliant_note(t), t, model="m", generated="2026-01-01")
+
+
+def _appendix_rows(md):
+    block = md[md.index(audit._APPENDIX_START):]
+    return [ln for ln in block.splitlines() if ln.startswith("| [")]
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_the_appendix_holds_every_configuration(cell, tables):
+    t = tables[cell]
+    f = _facts(t)
+    md = _rendered(t)
+    assert md.rstrip().endswith(audit._APPENDIX_END)
+    assert f"## {audit.APPENDIX_TITLE}" in md
+    rows = _appendix_rows(md)
+    configs = [x["id"] for x in t["facts"] if x["id"].startswith("config_")]
+    assert len(rows) == len(configs) == len(
+        {(r["batch"], r["avg_prompt_tokens"], r["avg_output_tokens"])
+         for r in map(json.loads, (ROOT / t["file"]).read_text().splitlines())})
+    link = re.compile(r'\[([^\]]+)\]\(([^ )]+)#L(\d+) "([^"]+)"\)')
+    for row, cfg in zip(rows, configs, strict=True):
+        cells = link.findall(row)
+        assert len(cells) == 5, row
+        suffix = cfg[len("config_"):]
+        b, p_, o = re.match(r"b(\d+)_p(\d+)_o(\d+)", suffix).groups()
+        want = [(b, cfg), (p_, cfg), (o, cfg), (f[f"ttft_median_{suffix}"]["display"],
+                f"ttft_median_{suffix}"), (f[f"tpot_median_{suffix}"]["display"],
+                f"tpot_median_{suffix}")]
+        for (text, target, line, fid), (wtext, wid) in zip(cells, want, strict=True):
+            assert (text, fid) == (wtext, wid)
+            assert target.endswith(Path(t["file"]).name)
+            assert int(line) == f[fid]["lines"][0]
+
+
+def test_the_appendix_is_outside_the_word_limit(tables):
+    t = tables[CELLS[0]]
+    md = _rendered(t)
+    assert audit.word_count(compliant_note(t)) <= audit.MAX_WORDS
+    assert audit.word_count(md) > audit.MAX_WORDS  # the appendix alone is long
+    assert audit.validate_text(md, t) == []
+
+
+def _tamperings(t, md):
+    f = _facts(t)
+    rows = _appendix_rows(md)
+    first = rows[0]
+    fid = "ttft_median_" + re.search(r'"config_([^"]+)"', first).group(1)
+    d = f[fid]["display"]
+    pos = max(i for i, ch in enumerate(d) if ch.isdigit())
+    changed = d[:pos] + str((int(d[pos]) + 1) % 10) + d[pos + 1:]
+    a = md.index(audit._APPENDIX_START)
+    h = md.index(audit._HEADER_END) + len(audit._HEADER_END)
+    line_no = f[fid]["lines"][0]
+    return {
+        "changed figure": md.replace(first, first.replace(f"[{d}](", f"[{changed}](", 1)),
+        "deleted row": md.replace(first + "\n", "", 1),
+        "swapped rows": md.replace(first + "\n" + rows[1], rows[1] + "\n" + first, 1),
+        "added row": md.replace(first, first + "\n" + first, 1),
+        "moved link": md.replace(first, first.replace(f"#L{line_no} ", "#L999 ", 1), 1),
+        "relabeled id": md.replace(first, first.replace(f'"{fid}"', '"ttft_min_x"', 1), 1),
+        "appendix removed": md[:a].rstrip() + "\n",
+        "header and appendix removed": md[h:a],
+        "text after appendix": md + "\nAlso 1.00 s.\n",
+        "header md5 edited": md.replace(f"`{t['raw_md5']}`", "`" + "0" * 32 + "`", 1),
+        "unclosed appendix": md.replace(audit._APPENDIX_END, "", 1),
+    }
+
+
+TAMPER_REASON = {
+    "changed figure": "appendix does not match",
+    "deleted row": "appendix does not match",
+    "swapped rows": "appendix does not match",
+    "added row": "appendix does not match",
+    "moved link": "appendix does not match",
+    "relabeled id": "appendix does not match",
+    "appendix removed": "appendix is missing",
+    "header and appendix removed": "not a rendered note",
+    "text after appendix": "text after the appendix",
+    "header md5 edited": "header does not match",
+    "unclosed appendix": "appendix block is not closed",
+}
+
+
+def test_a_tampered_appendix_is_rejected(tables):
+    for cell in CELLS:
+        t = tables[cell]
+        md = _rendered(t)
+        assert audit.validate_text(md, t) == []
+        for name, bad in _tamperings(t, md).items():
+            assert bad != md, (cell, name)
+            problems = audit.validate_text(bad, t)
+            assert problems, (cell, name, "accepted a tampered note")
+            assert TAMPER_REASON[name] in reasons(problems), (cell, name, reasons(problems))
+
+
+def test_a_tampered_appendix_names_the_line(tables):
+    t = tables[CELLS[0]]
+    md = _rendered(t)
+    first = _appendix_rows(md)[0]
+    bad = md.replace(first, first.replace("](", "](x/", 1).replace("| [", "| [9", 1), 1)
+    [p] = [p for p in audit.validate_text(bad, t) if "appendix" in p.reason]
+    assert bad.splitlines()[p.line - 1] == first.replace("| [", "| [9", 1).replace(
+        "](", "](x/", 1)
 
 
 def test_validate_command(tables, tmp_path, capsys):
@@ -579,13 +789,17 @@ def test_validate_command(tables, tmp_path, capsys):
     note = tmp_path / "note.md"
     note.write_text(compliant_note(t))
     with pytest.raises(SystemExit) as e:
-        main(["audit", "--validate", str(note), "--facts", str(facts)])
+        main(["audit", "--validate", str(note), "--facts", str(facts), "--raw"])
     assert e.value.code == 0
+    # Without --raw a bare reply is not a rendered note, so it is refused.
+    with pytest.raises(SystemExit) as e:
+        main(["audit", "--validate", str(note), "--facts", str(facts)])
+    assert e.value.code == audit.EXIT_REJECTED
     note.write_text(compliant_note(t).replace("## Where this stops",
                                               "About 412 ms.\n\n## Where this stops"))
     capsys.readouterr()
     with pytest.raises(SystemExit) as e:
-        main(["audit", "--validate", str(note), "--facts", str(facts)])
+        main(["audit", "--validate", str(note), "--facts", str(facts), "--raw"])
     assert e.value.code == audit.EXIT_REJECTED
     out = capsys.readouterr().out
     assert "'412'" in out and "figure not supplied" in out

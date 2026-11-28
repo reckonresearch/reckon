@@ -5,7 +5,9 @@ builds a facts table: every figure the note may use, already rounded, with
 the file and line numbers it came from. The validator takes a note and the
 table and rejects the note unless every figure in it is a cited table entry
 written exactly as the table writes it. The renderer turns a validated note
-into Markdown whose citations link to their source lines.
+into Markdown whose citations link to their source lines, between a header
+and an appendix of every configuration that the tool writes and the
+validator checks against the table.
 
 The model that writes the prose lives in berth.audit_writer, behind the
 `audit` extra. Nothing here calls a model or the network, and nothing here
@@ -42,9 +44,10 @@ DEFAULT_MEASURED = Path("data") / "measured"
 # Spelled-out numbers. The task's rule is about digits, but "sixty records" or
 # "twice as fast" is a figure the table did not supply, and a rule that only
 # looks at digits lets it through. Kept to words that are figures in every
-# reading; ordinals are left out because "second" is also a unit.
+# reading; ordinals are left out because "second" is also a unit, and "one"
+# because "one configuration" and "no one" are ordinary prose.
 _NUMBER_WORDS = (
-    "zero one two three four five six seven eight nine ten eleven twelve "
+    "zero two three four five six seven eight nine ten eleven twelve "
     "thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty "
     "thirty forty fifty sixty seventy eighty ninety hundred hundreds thousand "
     "thousands million millions billion dozen dozens half halves twice double "
@@ -56,6 +59,9 @@ _CITE_RE = re.compile(r"\[([^\[\]\n]*)\]")
 _HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$")
 _HEADER_START = "<!-- berth-audit:header"
 _HEADER_END = "<!-- /berth-audit:header -->"
+_APPENDIX_START = "<!-- berth-audit:appendix"
+_APPENDIX_END = "<!-- /berth-audit:appendix -->"
+APPENDIX_TITLE = "Every configuration"
 
 
 class AuditError(Exception):
@@ -81,6 +87,21 @@ def sig3(x):
     if r.adjusted() > exp:  # 9.996 rounds up to 10.0, one more digit than asked
         r = d.quantize(Decimal(1).scaleb(exp - 1), rounding=ROUND_HALF_EVEN)
     return format(r, "f")
+
+
+def fmt_ms(ms):
+    """A timing in milliseconds as (display, unit).
+
+    Three significant figures, trailing zeros kept: 12.0 ms, 185 ms. A value
+    that is 1000 ms or more once rounded is shown in seconds instead, 1.72 s or
+    11.0 s, because "11000 ms" hides that only three of its figures are
+    significant. Deciding on the rounded value means 999.6 ms is 1.00 s, not
+    a four-figure "1000 ms".
+    """
+    shown = sig3(ms)
+    if Decimal(shown) >= 1000:
+        return f"{sig3(ms / 1000)} s", "s"
+    return f"{shown} ms", "ms"
 
 
 def _manifest_path_for(cell_path):
@@ -207,7 +228,7 @@ def extract(cell, measured_dir=None):
     for i, r in records:
         groups.setdefault((r["batch"], r["avg_prompt_tokens"], r["avg_output_tokens"]),
                           []).append((i, r))
-    required_medians = []
+    medians = {"ttft": [], "tpot": []}  # (exact median, fact id, config id)
     for (b, p, o) in sorted(groups):
         rows = groups[(b, p, o)]
         lines = [i for i, _ in rows]
@@ -219,10 +240,32 @@ def extract(cell, measured_dir=None):
             vals = [r[key] for _, r in rows]
             for stat, fn in (("median", statistics.median), ("min", min), ("max", max)):
                 fid = f"{metric}_{stat}_{suffix}"
-                facts.append(_fact(fid, "derived", f"{sig3(fn(vals))} ms", "ms", cell_file,
+                display, unit = fmt_ms(fn(vals))
+                facts.append(_fact(fid, "derived", display, unit, cell_file,
                                    lines, source,
                                    f"{stat} of {key} over the records at {desc}"))
-            required_medians.append((metric, f"{metric}_median_{suffix}"))
+            medians[metric].append((statistics.median(vals), f"{metric}_median_{suffix}",
+                                    f"config_{suffix}"))
+
+    # The range of the cell, chosen here so the model never compares figures.
+    # Chosen on the exact medians, not the rounded displays; a tie goes to the
+    # first configuration in batch, prompt, output order.
+    by_id = {f["id"]: f for f in facts}
+    summary_ids = []
+    for metric, name in (("ttft", "TTFT"), ("tpot", "TPOT")):
+        ranked = medians[metric]
+        for end, pick in (("low", min), ("high", max)):
+            value, median_id, config_id = pick(ranked, key=lambda m: m[0])
+            m = by_id[median_id]
+            fid = f"summary_{metric}_median_{end}"
+            word = "lowest" if end == "low" else "highest"
+            fact = _fact(fid, "derived", m["display"], m["unit"], cell_file, m["lines"],
+                         source, f"{word} median {name} across configurations, at "
+                         f"{by_id[config_id]['display']}")
+            fact["config"] = config_id
+            fact["selects"] = median_id
+            facts.append(fact)
+            summary_ids.append(fid)
 
     manifest_text = manifest_path.read_text()
     precision = "; ".join(entry["precision"])
@@ -261,11 +304,9 @@ def extract(cell, measured_dir=None):
     for fid, display, what in absent:
         facts.append(_fact(fid, "absent", display, "", cell_file, every, "", what))
 
-    # Configurations in numeric order, TTFT before TPOT, so a note that walks
-    # the list reads batch 1 before batch 16.
-    required = ([fid for fid, _, _ in absent]
-                + [fid for m, fid in required_medians if m == "ttft"]
-                + [fid for m, fid in required_medians if m == "tpot"])
+    required = ([fid for fid, _, _ in absent] + summary_ids
+                + ["record_count", "label_silicon", "label_model",
+                   "label_silicon_provenance", "label_raw_md5"])
     return {
         "cell": Path(cell_file).stem,
         "file": cell_file,
@@ -486,12 +527,76 @@ def _link(fact, repo_root, out_dir):
     return f"{target.as_posix()}#L{fact['lines'][0]}"
 
 
-def render(note, table, *, model, generated, repo_root=None, out_dir=None):
-    """Markdown for a validated note: header block, linked citations.
+_CONFIG_ID_RE = re.compile(r"^config_b(\d+)_p(\d+)_o(\d+)$")
+_LINK_DIR_RE = re.compile(r"\]\(([^()\s]*/)?([^()/\s]+#L\d+)")
 
-    The header is written here, not by the model. Each citation becomes a
-    link to its source file and first line, and each figure carries the
-    provenance label of the fact it came from.
+
+def _header(table, model, generated):
+    return [
+        f"{_HEADER_START} written by berth, not by the model -->",
+        f"# Audit note: {table['cell']}",
+        "",
+        "| | |",
+        "| --- | --- |",
+        f"| cell | `{table['cell']}` |",
+        f"| file | `{table['file']}` |",
+        f"| raw_md5 | `{table['raw_md5']}` |",
+        f"| model | `{model}` |",
+        f"| generated | {generated} |",
+        "",
+        "Every figure in the body is a cited row of the facts table, written exactly "
+        "as the table writes it. Each link opens the first source line. Reproduce "
+        f"the table with `berth audit {table['cell']} --facts-only`.",
+        _HEADER_END,
+    ]
+
+
+def appendix(table, *, repo_root=None, out_dir=None):
+    """The tool-written table of every configuration, as Markdown lines.
+
+    One row per configuration: batch, prompt tokens, output tokens, median
+    TTFT and median TPOT. Each figure is a fact's display string (or, for the
+    first three columns, a number taken from the configuration fact) linked to
+    the first source line, with the fact id as the link title.
+    """
+    facts = {f["id"]: f for f in table["facts"]}
+    repo_root = repo_root or _REPO
+
+    def cell(text, fact):
+        return f'[{text}]({_link(fact, repo_root, out_dir)} "{fact["id"]}")'
+
+    rows, provs = [], set()
+    for f in table["facts"]:
+        m = _CONFIG_ID_RE.match(f["id"])
+        if not m:
+            continue
+        suffix = f["id"][len("config_"):]
+        ttft, tpot = facts[f"ttft_median_{suffix}"], facts[f"tpot_median_{suffix}"]
+        provs |= {f["provenance"], ttft["provenance"], tpot["provenance"]}
+        rows.append("| " + " | ".join([cell(m.group(1), f), cell(m.group(2), f),
+                                       cell(m.group(3), f), cell(ttft["display"], ttft),
+                                       cell(tpot["display"], tpot)]) + " |")
+    return [
+        f"{_APPENDIX_START} written by berth, not by the model -->",
+        f"## {APPENDIX_TITLE}",
+        "",
+        "One row per configuration, from the facts table. Each figure links to the "
+        "first source line of its configuration; hover a link for its fact id. "
+        f"Provenance of every figure in this table: {', '.join(sorted(provs))}.",
+        "",
+        "| batch | prompt tokens | output tokens | median TTFT | median TPOT |",
+        "| ---: | ---: | ---: | ---: | ---: |",
+        *rows,
+        _APPENDIX_END,
+    ]
+
+
+def render(note, table, *, model, generated, repo_root=None, out_dir=None):
+    """Markdown for a validated note: header, linked body, appendix.
+
+    The header and the appendix are written here, not by the model. Each
+    citation in the body becomes a link to its source file and first line,
+    and each figure carries the provenance label of the fact it came from.
     """
     facts = {f["id"]: f for f in table["facts"]}
     repo_root = repo_root or _REPO
@@ -506,46 +611,89 @@ def render(note, table, *, model, generated, repo_root=None, out_dir=None):
             out += f" ({f['provenance']})"
         return out
 
-    body = _CITE_RE.sub(sub, note.strip()) + "\n"
-    header = "\n".join([
-        f"{_HEADER_START} written by berth, not by the model -->",
-        f"# Audit note: {table['cell']}",
-        "",
-        "| | |",
-        "| --- | --- |",
-        f"| cell | `{table['cell']}` |",
-        f"| file | `{table['file']}` |",
-        f"| raw_md5 | `{table['raw_md5']}` |",
-        f"| model | `{model}` |",
-        f"| generated | {generated} |",
-        "",
-        "Every figure below is a cited row of the facts table, written exactly as "
-        "the table writes it. Each link opens the first source line. Reproduce "
-        f"the table with `berth audit {table['cell']} --facts-only`.",
-        _HEADER_END,
-        "",
-    ])
-    return header + "\n" + body
+    body = _CITE_RE.sub(sub, note.strip())
+    return "\n".join([*_header(table, model, generated), "", body, "",
+                      *appendix(table, repo_root=repo_root, out_dir=out_dir)]) + "\n"
 
 
-def unrender(text, table):
-    """Recover the model's note from rendered Markdown, for re-validation.
+def _block(text, start, end, name, problems):
+    """(start, end) offsets of a marked block, or None when it is absent."""
+    a = text.find(start)
+    if a < 0:
+        return None
+    b = text.find(end, a)
+    if b < 0:
+        problems.append(Problem(*_pos(text, a), name, f"{name} block is not closed"))
+        return a, len(text)
+    return a, b + len(end)
 
-    Strips the tool-written header and turns each linked citation back into
-    a bare one. A link that points anywhere but the fact's own file and first
-    line, or a provenance label that is not the fact's, is a problem: the
-    rendered note is what a reader sees, so it is checked as well.
+
+def _canon(lines):
+    # Link targets are relative to wherever the note was written, so only
+    # the file name and line number are compared.
+    return [_LINK_DIR_RE.sub(r"](\2", ln) for ln in lines]
+
+
+def unrender(text, table, *, raw=False):
+    """Recover the model's body from a rendered note, and check what the tool wrote.
+
+    A rendered note is what a reader sees, so it is checked as well as the
+    body: the header must name this cell, the appendix must be exactly the one
+    the facts table produces, every link must point at its fact's file and
+    first line, and every provenance label must be the fact's own. With
+    raw=True a note with neither block is accepted as a bare model reply;
+    otherwise their absence is itself a problem, so deleting both cannot pass a
+    tampered note off as a raw one.
     """
     facts = {f["id"]: f for f in table["facts"]}
     problems = []
-    if _HEADER_START in text:
-        a = text.index(_HEADER_START)
-        if _HEADER_END not in text[a:]:
-            problems.append(Problem(0, 0, "header", "header block is not closed"))
-        else:
-            b = text.index(_HEADER_END, a) + len(_HEADER_END)
-            text = text[:a] + text[b:]
-            text = text.lstrip("\n")
+    head = _block(text, _HEADER_START, _HEADER_END, "header", problems)
+    appx = _block(text, _APPENDIX_START, _APPENDIX_END, "appendix", problems)
+    if not head and not appx and not raw:
+        problems.append(Problem(0, 0, "header and appendix",
+                                "not a rendered note: header and appendix are missing. "
+                                "Use --raw to check a bare model reply"))
+    if head and not appx:
+        problems.append(Problem(0, 0, APPENDIX_TITLE,
+                                "appendix is missing; a rendered note must carry it"))
+    if appx and not head:
+        problems.append(Problem(0, 0, "header",
+                                "header is missing; a rendered note must carry it"))
+    if head:
+        if text[:head[0]].strip():
+            problems.append(Problem(1, 1, text[:head[0]].strip()[:40],
+                                    "text before the header"))
+        block = text[head[0]:head[1]].splitlines()
+        for want in _header(table, "", "")[5:8]:  # cell, file, raw_md5
+            if want not in block:
+                problems.append(Problem(*_pos(text, head[0]), want,
+                                        "header does not match the facts table"))
+    if appx:
+        if text[appx[1]:].strip():
+            problems.append(Problem(*_pos(text, appx[1]), text[appx[1]:].strip()[:40],
+                                    "text after the appendix"))
+        raw_lines = text[appx[0]:appx[1]].splitlines()
+        got, want = _canon(raw_lines), _canon(appendix(table))
+        first_line = _pos(text, appx[0])[0]
+        for k in range(max(len(got), len(want))):
+            if k >= len(got) or k >= len(want) or got[k] != want[k]:
+                col, shown = 1, "(end of appendix)"
+                if k < len(raw_lines):
+                    shown = raw_lines[k][:80]
+                    if k < len(want):
+                        # Point at the first table cell that differs.
+                        gc, wc = got[k].split(" | "), want[k].split(" | ")
+                        rc = raw_lines[k].split(" | ")
+                        j = next((j for j in range(min(len(gc), len(wc)))
+                                  if gc[j] != wc[j]), 0)
+                        if len(rc) == len(gc):
+                            col = len(" | ".join(rc[:j])) + (3 if j else 0) + 1
+                            shown = rc[j][:80]
+                problems.append(Problem(first_line + k, col, shown,
+                                        "appendix does not match the facts table"))
+                break
+
+    text = text[head[1] if head else 0:appx[0] if appx else len(text)].strip("\n")
     link_re = re.compile(r"\[([^\[\]\n]*)\]\(([^()\s]*)\)")
     out, last = [], 0
     for m in link_re.finditer(text):
@@ -571,7 +719,11 @@ def unrender(text, table):
     return "".join(out), problems
 
 
-def validate_text(text, table):
-    """Validate a raw model note or a rendered note."""
-    note, problems = unrender(text, table)
+def validate_text(text, table, *, raw=False):
+    """Validate a rendered note, or with raw=True a bare model reply.
+
+    The digit rules and the word limit apply to the model's body only. The
+    header and appendix are checked against the facts table instead.
+    """
+    note, problems = unrender(text, table, raw=raw)
     return problems + validate(note, table)

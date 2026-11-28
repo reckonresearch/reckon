@@ -39,11 +39,22 @@ MAX_TOKENS = 16000
 INSTALL_HINT = "berth audit needs the audit extra: pip install 'berth-placement[audit]'"
 
 INSTRUCTIONS = f"""\
-You write a one-page audit note on one measured cell of an inference \
-benchmark corpus. The user message is the facts table for that cell, as \
-JSON. It is the only source you have. Each fact has an id, a kind (record, \
-derived, label or absent), a display string, a unit, and a short description \
-in "what".
+You write a short audit note on one measured cell of an inference benchmark \
+corpus. The reader is a person deciding whether to trust the run. The user \
+message is the facts table for that cell, as JSON. It is the only source you \
+have. Each fact has an id, a kind (record, derived, label or absent), a \
+display string, a unit, and a description in "what".
+
+The note is a reading of the cell, not a listing of it. State what was \
+measured and on what: the record count, the silicon, the model, and how the \
+silicon identity was established. Give the range of the cell using the four \
+summary facts (summary_ttft_median_low, summary_ttft_median_high, \
+summary_tpot_median_low, summary_tpot_median_high); their "what" text says \
+which configuration each comes from, and each names its config fact. Say \
+plainly what the records do not show. Say where the note stops, citing the \
+source hash. You may cite other facts to illustrate a point, such as one \
+configuration's median, but do not list them all: the tool appends a table of \
+every configuration after your note.
 
 Write at most {MAX_WORDS} words in three sections, each introduced by a \
 Markdown heading of the form "## <title>", with these titles exactly and in \
