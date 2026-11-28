@@ -169,9 +169,10 @@ prints says which.
 `berth audit <cell>` writes a one-page note on one measured cell. A model
 writes the prose; the tool supplies every figure, rejects any note that holds
 a figure no run produced, and requires the note to say what the run did not
-check. Each figure links to the record lines it was computed from. The facts
-table and the validator are standard library only; the model call needs the
-optional `audit` extra. See [docs/audit.md](docs/audit.md).
+check. Each figure links to the record lines it was computed from, and the
+tool appends a table of every configuration. The facts table and the
+validator are standard library only; the model call needs the optional
+`audit` extra. See [docs/audit.md](docs/audit.md).
 
 ## When it is wrong
 

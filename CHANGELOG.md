@@ -5,17 +5,30 @@
 - `berth audit`, a one-page audit note for one measured cell in
   `data/measured`. The extractor builds a facts table from the cell file and
   its manifest entry: record counts, configurations, the median, minimum and
-  maximum TTFT and TPOT per configuration rounded to three significant
-  figures, labels, and what the records cannot show. Every fact names its
-  source file and lines.
-- A validator that rejects any note holding a figure not written exactly as a
-  cited fact's display string, a number spelled as a word, a missing required
-  citation, an absent fact cited outside "What the run does not show", or a
-  digit under "Unverified". It never repairs a note.
+  maximum TTFT and TPOT per configuration, labels, and what the records cannot
+  show. Every fact names its source file and lines.
+- Four summary facts per cell: the lowest and the highest median TTFT across
+  configurations, and the lowest and the highest median TPOT. The extractor
+  chooses them, and each names the configuration it comes from. The required
+  set is now every absent fact, the four summary facts, the record count, the
+  silicon, the model, the silicon provenance and the source hash. Every other
+  fact can be cited but doesn't have to be.
+- Timings are shown with three significant figures, trailing zeros kept, and
+  in seconds from 1000 ms: `12.0 ms`, `185 ms`, `1.72 s`, `11.0 s`.
+- A validator that rejects a body holding a figure not written exactly as a
+  cited fact's display string, a number spelled as a word ("one" is allowed),
+  a missing required citation, an absent fact cited outside "What the run
+  does not show", or a digit under "Unverified". It never repairs a note.
+- A tool-written appendix, "Every configuration", after the model's body:
+  one row per configuration with batch, prompt tokens, output tokens, median
+  TTFT and median TPOT, each linked to its first source line. `--validate`
+  regenerates it from the facts table and rejects a note whose appendix was
+  altered or removed. `--raw` checks a bare model reply instead.
 - The model call, behind a new optional `audit` extra and imported only inside
-  the function that makes it. One retry with the validator's errors; a second
-  rejection writes nothing and exits 1. The default model is
-  `claude-opus-5-5`, overridden by `BERTH_AUDIT_MODEL`.
+  the function that makes it. The instructions ask for a short reading of the
+  cell for a person deciding whether to trust the run. One retry with the
+  validator's errors; a second rejection writes nothing and exits 1. The
+  default model is `claude-opus-5-5`, overridden by `BERTH_AUDIT_MODEL`.
 - `berth audit <cell> --facts-only` and `berth audit --validate NOTE --facts
   FACTS`, which need no extra and no network.
 

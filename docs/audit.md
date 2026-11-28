@@ -3,17 +3,19 @@
 `berth audit` writes a one-page note on one measured cell in `data/measured`.
 A model writes the prose. The tool decides which figures the prose may
 contain, and rejects any note that holds a figure no run produced or that
-leaves out what the run did not check.
+leaves out what the run did not check. The tool, not the model, appends a
+table of every configuration.
 
 It reads published records only. It does not run, place, route or proxy
 inference, and it does not read the estimator, its calibration, or anything
 fitted. The note describes measured records and nothing else.
 
 ```
-berth audit <cell>                         write a note (needs the audit extra and a key)
-berth audit <cell> --out PATH              write the note to PATH
-berth audit <cell> --facts-only            print the facts table
-berth audit --validate NOTE --facts FACTS  check a note against a facts table
+berth audit <cell>                               write a note (needs the audit extra and a key)
+berth audit <cell> --out PATH                    write the note to PATH
+berth audit <cell> --facts-only                  print the facts table
+berth audit --validate NOTE --facts FACTS        check a rendered note
+berth audit --validate NOTE --facts FACTS --raw  check a bare model reply
 ```
 
 `<cell>` is a cell name from `data/measured/manifest.json`, such as
@@ -32,10 +34,13 @@ fact has:
 | `id` | a short stable identifier, such as `ttft_median_b8_p2049_o128` |
 | `kind` | `record`, `derived`, `label` or `absent` |
 | `display` | the exact string the note must use |
-| `unit` | `ms`, `tokens`, `records` or empty |
+| `unit` | `ms`, `s`, `tokens`, `records` or empty |
 | `file`, `lines` | the source file and the 1-based line numbers the fact comes from |
 | `provenance` | `measured` for figures from the records, the record's `silicon_provenance` for the silicon identity, `manifest` for manifest metadata, empty for absent facts |
 | `what` | a plain description, for the model and the reader |
+
+Summary facts also carry `config`, the id of the configuration fact they
+come from, and `selects`, the id of the median they select.
 
 The facts:
 
@@ -44,8 +49,16 @@ The facts:
   fact per configuration so a note can name a configuration.
 - **Derived facts.** For each configuration (batch, prompt tokens, output
   tokens): the median, minimum and maximum of `measured_ttft_ms` and of
-  `measured_tpot_ms`, rounded to three significant figures, with every input
-  line listed. The extractor computes them. The model does no arithmetic.
+  `measured_tpot_ms`, with every input line listed. The extractor computes
+  them. The model does no arithmetic.
+- **Summary facts.** The lowest and the highest median TTFT across
+  configurations, and the lowest and the highest median TPOT:
+  `summary_ttft_median_low`, `summary_ttft_median_high`,
+  `summary_tpot_median_low` and `summary_tpot_median_high`. Each has the
+  display string and source lines of the median it selects. The extractor
+  chooses them on the exact medians, not the rounded displays, and a tie goes
+  to the first configuration in batch, prompt, output order. The model does
+  no comparison.
 - **Label facts.** `source`, `silicon`, `model_name` and `silicon_provenance`
   from the records; `precision` and `raw_md5` from the manifest. The extractor
   refuses a cell whose records and manifest disagree on source, silicon,
@@ -56,9 +69,16 @@ The facts:
   `silicon_provenance` is not `captured`, and precision when the manifest
   marks it as assumed.
 
-The table also carries `required`: every absent fact, and the median TTFT and
-median TPOT for every configuration. Two runs on one cell print byte-identical
-tables.
+**Display format.** Timings have three significant figures, and trailing
+zeros are kept so all three are always visible: `12.0 ms`, `185 ms`. A value
+of 1000 ms or more is shown in seconds: `1.72 s`, `11.0 s`. The rule is
+applied after rounding, so 999.6 ms is shown as `1.00 s`, not as a
+four-figure `1000 ms`.
+
+**Required facts.** `required` lists every absent fact, the four summary
+facts, `record_count`, `label_silicon`, `label_model`,
+`label_silicon_provenance` and `label_raw_md5`. Every other fact can be cited
+but doesn't have to be. Two runs on one cell print byte-identical tables.
 
 ### 2. Writer (`berth/audit_writer.py`, behind the `audit` extra)
 
@@ -72,12 +92,19 @@ The model is `claude-opus-5-5` unless `BERTH_AUDIT_MODEL` names another.
 The request carries the instructions as the system prompt and the facts table
 as the only user message. Nothing else from the repository is sent.
 
-The instructions ask for at most 300 words in three sections titled exactly
-**What the run shows**, **What the run does not show** and **Where this
-stops**. Every figure must be written as its display string, followed at
-once by its fact id in square brackets. No arithmetic, no figure that is not
-in the table, every required id cited. Anything the model believes but cannot
-support goes under a fourth heading, **Unverified**, with no digits.
+The instructions describe the note as a short reading of the cell for a
+person deciding whether to trust the run. It should state what was measured
+and on what, give the range using the summary facts, say plainly what the
+records do not show, and say where the note stops. It may cite optional facts
+to illustrate a point but should not list them all, because the tool appends
+every configuration.
+
+The note has at most 300 words in three sections titled exactly **What the
+run shows**, **What the run does not show** and **Where this stops**. Every
+figure must be written as its display string, followed at once by its fact
+id in square brackets. No arithmetic, no figure that is not in the table,
+and every required id cited. Anything the model believes but cannot support
+goes under a fourth heading, **Unverified**, with no digits.
 
 No sampling parameter is sent. The current model rejects `temperature`,
 `top_p` and `top_k`, and so does every model under the API version the SDK
@@ -90,7 +117,8 @@ exits 3. Without a key it exits 4 before making any request.
 
 ### 3. Validator (`berth/audit.py`, standard library only)
 
-A note is rejected unless all of these hold:
+These rules apply to the model's body only. A body is rejected unless all of
+them hold:
 
 1. Every run of digits sits inside a cited value or inside a bracketed fact
    id. A cited value is the fact's display string, then at most one space,
@@ -98,9 +126,12 @@ A note is rejected unless all of these hold:
    exactly. A digit directly before the display (so `1185 ms` cannot pass as
    `185 ms`) breaks the match. Unicode digits, fractions and superscripts
    count as digits.
-2. No number is written as a word (`sixty`, `twice`, `half`, `percent` and
-   similar). This goes beyond the digit rule, because "twice as fast" is a
-   figure the table did not supply.
+2. No number is written as a word. This goes beyond the digit rule, because
+   "twice as fast" is a figure the table did not supply. The rejected words
+   are: zero, two to twenty, thirty to ninety by tens, hundred(s),
+   thousand(s), million(s), billion, dozen(s), half, halves, twice, double,
+   doubled, triple, tripled, quadruple, percent and percentage. "One" is
+   allowed, because "one configuration" and "no one" are ordinary prose.
 3. Every id in `required` is cited at least once.
 4. Every absent fact is cited inside **What the run does not show**.
 5. **Unverified**, if present, is last and contains no digits at all,
@@ -116,14 +147,36 @@ column, and exits 1. It never repairs a note. When writing, one retry is
 allowed with the validator's errors appended to the instructions. If the
 second note also fails, nothing is written and the command exits 1.
 
-On success the tool writes Markdown. A header block, written by the tool and
-not the model, gives the cell, the manifest `raw_md5`, the model identifier
-the API reported, and the generation date. In the body each fact id links to
-its source file and first line, followed by the fact's provenance label.
+## The rendered note
 
-`--validate` accepts the model's raw note or the rendered Markdown. For a
-rendered note it also checks that every link points at its fact's file and
-first line, and that every provenance label is the fact's own.
+On success the tool writes Markdown in three parts:
+
+- **Header**, between `<!-- berth-audit:header -->` markers: the cell, the
+  file, the manifest `raw_md5`, the model identifier the API reported, and
+  the generation date.
+- **Body**, the model's note. Each fact id links to its source file and first
+  line, and is followed by the fact's provenance label.
+- **Appendix**, between `<!-- berth-audit:appendix -->` markers, titled
+  "Every configuration". One row per configuration with batch, prompt tokens,
+  output tokens, median TTFT and median TPOT. Each figure links to its first
+  source line, with the fact id as the link title. The header and appendix
+  are written by the tool, so the word limit and the digit rules don't apply
+  to them.
+
+By default `--validate` expects a rendered note. It regenerates the appendix
+from the facts table and requires an exact match, comparing only the file
+name of each link because link paths depend on where the note was written.
+A changed figure, a deleted, added or reordered row, a moved link or a
+changed id is rejected, and so is text after the appendix. A note with the
+appendix removed is rejected. A note with both the header and the appendix
+removed is also rejected, so stripping them can't pass a tampered note off as
+a raw one. The header must name this cell, file and `raw_md5`. Every link in
+the body must point at its fact's file and first line, and every provenance
+label must be the fact's own.
+
+`--raw` checks a bare model reply, with no header and no appendix, against
+the body rules. Line and column positions for body problems refer to the
+body with the links taken out again.
 
 ## Exit codes
 
@@ -138,24 +191,24 @@ first line, and that every provenance label is the fact's own.
 
 ## A rejected note, worked through
 
-This example starts from a note that passes for `a100-80g_llama3-8b`. Four
-plants were made:
+This example starts from a model reply that passes for
+`a100-80g_llama3-8b`. Four plants were made:
 
-- Line 5, `185 ms [ttft_median_b1_p2049_o128]` changed to `186 ms
-  [ttft_median_b1_p2049_o128]`.
-- Line 9, a new sentence: `The worst request took about 3500 ms.`
+- Line 5, `11.0 s [summary_ttft_median_high]` changed to `11.1 s
+  [summary_ttft_median_high]`.
+- Line 7, a new sentence: `The worst request took about 3500 ms.`
 - The citation `Power draw was not recorded [absent_power].` deleted.
-- Line 21, under Unverified: `Time to first token seems to grow roughly 17x
+- Line 19, under Unverified: `Time to first token seems to grow roughly 17x
   with prompt length here.`
 
 ```
 $ berth audit a100-80g_llama3-8b --facts-only > facts.json
-$ berth audit --validate rejected-example.md --facts facts.json
-5:103: '186 ms [ttft_median_b1_p2049_o128]': figure does not match ttft_median_b1_p2049_o128, whose display is '185 ms'
-5:103: '186': figure not supplied by a cited fact
-9:30: '3500': figure not supplied by a cited fact
-21:43: '17': Unverified must contain no digits
-21:43: '17': figure not supplied by a cited fact
+$ berth audit --validate rejected-example.md --facts facts.json --raw
+5:169: '11.1 s [summary_ttft_median_high]': figure does not match summary_ttft_median_high, whose display is '11.0 s'
+5:169: '11.1': figure not supplied by a cited fact
+7:30: '3500': figure not supplied by a cited fact
+19:43: '17': Unverified must contain no digits
+19:43: '17': figure not supplied by a cited fact
 note: 'absent_power': absent fact must be cited under What the run does not show
 note: 'absent_power': required fact is not cited
 rejected: 7 problem(s) in rejected-example.md
@@ -169,6 +222,16 @@ citation at all. `17x` breaks two rules at once. The deleted power citation
 fails the required list and the absent-fact rule. A note that fixes only
 some of these is still rejected.
 
+A rendered note whose appendix was edited, here with the median TTFT for
+batch 8, 2049 prompt tokens, 128 output tokens changed from `1.10 s` to
+`1.01 s`:
+
+```
+$ berth audit --validate tampered-appendix.md --facts facts.json
+54:224: '[1.01 s](data/measured/a100-80g_llama3-8b.jsonl#L4 "ttft_median_b8_p2049_o128")': appendix does not match the facts table
+rejected: 1 problem(s) in tampered-appendix.md
+```
+
 ## What this does not establish
 
 The validator proves that each figure in an accepted note is a value the
@@ -180,6 +243,8 @@ line, and that check is the reader's to make.
 ## Tests
 
 `tests/test_audit.py` runs with no network and without the extra; the model
-is a stub. It recomputes every median from the raw lines for all seven cells,
-passes a compliant note for each cell, and rejects 20 of 20 planted false
-figures across five kinds of plant.
+is a stub. For all seven cells it recomputes every median, and the four
+summary facts, from the raw lines. It also passes a compliant note for each
+cell and checks that the appendix holds every configuration. It rejects 20
+of 20 planted false figures across five kinds of plant, and eleven kinds of
+tampering with a rendered note.
