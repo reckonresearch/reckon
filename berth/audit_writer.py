@@ -103,7 +103,9 @@ it and names the missing id.
 - Cite nothing beyond the required ids and the configuration facts they name. \
 In particular, cite no other configuration fact and no per-configuration \
 figure (ids beginning ttft_ or tpot_), even to illustrate a point, so that \
-every note on a cell cites the same facts. The appended table covers the rest.
+every note on a cell cites the same facts. The appended table covers the rest. \
+The validator enforces this: it rejects any citation outside that set and \
+names the id. The other facts in the table are context, not citations.
 - Cite every fact of kind "absent" inside {HEADINGS[1]}.
 - Anything you believe but cannot support from the table goes under a fourth \
 heading, "## {UNVERIFIED}", placed last, as sentences with no digits at all.

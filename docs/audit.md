@@ -103,8 +103,11 @@ A uniform count belongs to every configuration, so it carries none.
 
 **The expected citation set.** The required ids plus the configuration fact
 named by each required fact that has one. `audit.expected_citations(table)`
-returns it. A note that follows the instructions cites exactly this set, so
-two notes on one cell cite the same facts however they are worded.
+returns it. The validator accepts no citation outside this set (rule 10), and
+rules 3 and 9 make it cite all of it, so two accepted notes on one cell cite
+the same facts however they are worded. The other facts stay in the table as
+context: the per-configuration figures are printed in the appendix, and the
+model may read the rest but not cite it.
 
 ### 2. Writer (`berth/audit_writer.py`, behind the `audit` extra)
 
@@ -128,10 +131,8 @@ The instructions tell the model to cite every required id, to cite the
 configuration fact of every configuration-bound fact in the same sentence,
 and to cite nothing beyond those: no other configuration fact and no
 per-configuration figure (ids beginning `ttft_` or `tpot_`), even to
-illustrate a point. The first two are enforced by the validator (rules 3
-and 9 below). The third is an instruction only: a note that adds an
-optional citation still passes, and its cited set then differs from another
-run's.
+illustrate a point. The instructions say the validator enforces all three
+(rules 3, 9 and 10 below).
 
 The instructions also set three rules about repeated records:
 
@@ -211,6 +212,14 @@ them hold:
    the missing id, for example `'spread_ttft_widest': spread_ttft_widest
    belongs to one configuration: cite config_b1_p2049_o128 in the same
    sentence`.
+10. Every citation of a fact in the table is in the expected citation set.
+    Anything else, such as a per-configuration median, another configuration
+    or a label outside the required set, is rejected at its position with a
+    message naming the id: `'ttft_median_b8_p2049_o128':
+    ttft_median_b8_p2049_o128 is not in the expected citation set (the
+    required facts and the configurations they name); the appendix covers
+    every per-configuration figure`. An id that is not in the table at all
+    gets rule 1's "not a fact id in the table" instead.
 
 On rejection the command prints each offending token with its line and
 column, and exits 1. It never repairs a note. When writing, one retry is
@@ -354,9 +363,9 @@ about all configurations are given to the model but not enforced. A note
 that says the repeats agree closely while citing one configuration's minimum
 and maximum, as long as it cites the required spread facts somewhere else,
 passes the validator. The spread facts make the honest statement available
-and required. They do not make the dishonest one impossible. Likewise the
-validator does not forbid citations beyond the expected set, so equal cited
-sets across runs rest on the model following the instruction.
+and required. They do not make the dishonest one impossible. Equal cited sets
+across runs are enforced. Equal prose is not, and neither is the order or
+the number of times each fact is cited.
 
 ## Tests
 
@@ -380,7 +389,11 @@ rejected by name (including when the configuration is moved to another
 sentence, and on a second citation), and that two differently worded
 compliant notes on each cell cite equal id sets, equal to the expected
 citation set. It reproduces the live repeat failure: a note that leaves out
-the configurations of the two widest spreads is rejected. It checks that
+the configurations of the two widest spreads is rejected. On all seven
+cells it adds one extra per-configuration citation to a compliant note and
+checks that exactly that citation is rejected, by name, as a bare reply and
+as a rendered note. It checks that every fact outside the expected set is
+rejected when cited and every fact inside it may be cited again. It checks that
 the instructions state the
 number-word rule before the note rules and list every rejected word, that
 the forbidden example is rejected and the given one passes, and that

@@ -1474,3 +1474,92 @@ def test_the_instructions_state_the_citation_set_rules():
     assert "no per-configuration figure" in text and "every note on a cell cites the same" \
         in text
     assert "illustrate a point, such as one" not in text  # the old invitation is gone
+
+
+# --------------------------------------------------------------------------
+# Only the expected citation set may be cited
+# --------------------------------------------------------------------------
+
+
+def _add_sentence(note, sentence):
+    anchor = "\n\n## What the run does not show"
+    assert anchor in note
+    return note.replace(anchor, f" {sentence}{anchor}", 1)
+
+
+def _outside(t):
+    return [x["id"] for x in t["facts"] if x["id"] not in audit.expected_citations(t)]
+
+
+def _extra_reason(fid):
+    return (f"{fid} is not in the expected citation set (the required facts and the "
+            "configurations they name); the appendix covers every per-configuration "
+            "figure")
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_one_extra_per_configuration_citation_is_rejected(cell, tables):
+    t = tables[cell]
+    f = _facts(t)
+    note = compliant_note(t)
+    assert audit.validate(note, t) == []
+    expected = audit.expected_citations(t)
+    configs = [x["id"] for x in t["facts"] if x["id"].startswith("config_")]
+    # A configuration the note does not already cite, and its median TTFT.
+    cfg = next(c for c in configs[len(configs) // 2:] if c not in expected)
+    fid = "ttft_median_" + cfg[len("config_"):]
+    assert fid not in expected
+    bad = _add_sentence(note, f"For example, it is {f[fid]['display']} [{fid}].")
+    [p] = audit.validate(bad, t)  # that citation and nothing else
+    assert p.token == fid and p.reason == _extra_reason(fid)
+    assert "appendix covers every per-configuration figure" in p.reason
+    assert bad.splitlines()[p.line - 1][p.col - 1:].startswith(f"[{fid}]")
+    # The same note, rendered, is rejected by --validate's path too.
+    md = audit.render(bad, t, model="m", generated="2026-01-01")
+    assert fid in [x.token for x in audit.validate_text(md, t)]
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_every_fact_outside_the_expected_set_is_rejected_when_cited(cell, tables):
+    t = tables[cell]
+    f = _facts(t)
+    note = compliant_note(t)
+    outside = _outside(t)
+    # Per-configuration figures, other configurations, and the remaining labels.
+    assert any(i.startswith("tpot_max_") for i in outside)
+    assert any(i.startswith("config_") for i in outside)
+    assert {"label_precision", "label_source", "schema", "batch_sizes"} <= set(outside)
+    for fid in outside:
+        bad = _add_sentence(note, f"Also {f[fid]['display']} [{fid}].")
+        problems = audit.validate(bad, t)
+        assert [p.token for p in problems] == [fid], (fid, reasons(problems))
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_every_expected_id_may_be_cited_again(cell, tables):
+    t = tables[cell]
+    f = _facts(t)
+    note = compliant_note(t)
+    for fid in sorted(audit.expected_citations(t)):
+        cite = f"{f[fid]['display']} [{fid}]"
+        if f[fid].get("config"):
+            cfg = f[fid]["config"]
+            cite += f" at {f[cfg]['display']} [{cfg}]"
+        if f[fid]["kind"] == "absent":
+            continue  # its place is the absent-facts section, checked elsewhere
+        bad = _add_sentence(note, f"Again, {cite}.")
+        assert audit.validate(bad, t) == [], (fid, reasons(audit.validate(bad, t)))
+
+
+def test_an_unknown_id_is_reported_once_and_not_as_outside_the_set(tables):
+    t = tables[CELLS[0]]
+    bad = _add_sentence(compliant_note(t), "Also [no_such_fact].")
+    [p] = audit.validate(bad, t)
+    assert p.reason == "not a fact id in the table"
+
+
+def test_the_instructions_say_the_citation_set_is_enforced():
+    text = w.INSTRUCTIONS
+    rule = text.index("Cite nothing beyond the required ids")
+    assert "The validator enforces this" in text[rule:]
+    assert "rejects any citation outside that set" in text[rule:]

@@ -536,6 +536,7 @@ def validate(note, table):
 
     problems += _median_rule(note, table, facts, cited)
     problems += _config_rule(note, facts, cited)
+    problems += _citation_set_rule(note, table, cited)
 
     dns = span(HEADINGS[1])
     for f in table["facts"]:
@@ -578,6 +579,23 @@ def _sentence(note, at):
             end = m.end()
             break
     return start, end
+
+
+def _citation_set_rule(note, table, cited):
+    """Only the expected citation set may be cited.
+
+    The required facts and the configurations they name are every fact a
+    note needs. Anything else, a per-configuration median for example, is a
+    choice that differs from run to run, and the appendix already prints
+    every per-configuration figure. So two accepted notes on one cell cite
+    the same facts however they are worded.
+    """
+    allowed = expected_citations(table)
+    return [Problem(*_pos(note, at), fid,
+                    f"{fid} is not in the expected citation set (the required facts "
+                    "and the configurations they name); the appendix covers every "
+                    "per-configuration figure")
+            for fid, at in cited if fid not in allowed]
 
 
 def _config_rule(note, facts, cited):

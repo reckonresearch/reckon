@@ -67,6 +67,12 @@
   configuration or per-configuration figure, so two runs cite the same
   facts. The earlier invitation to cite an optional figure is removed.
   `audit.expected_citations(table)` returns that set.
+- The validator enforces the citation set: a citation of any fact outside
+  `audit.expected_citations(table)` is rejected with a message naming the id
+  and saying the appendix covers every per-configuration figure. This also
+  rules out the optional labels (`label_source`, `label_precision`) and the
+  record facts outside the required set (`schema`, `batch_sizes`,
+  `prompt_tokens`, `output_tokens`). The instructions say it is enforced.
 - A test of the exit criterion: one false figure planted in 20 positions
   across every section of a compliant note is rejected 20 of 20, as a bare
   reply and as a rendered note.
@@ -81,7 +87,8 @@
   second cited `config_b1_p2049_o128` and `config_b8_p7681_o128`, the
   configurations of the two widest spreads, and the first did not. The
   required spreads and the same-sentence configuration rule above make a note
-  like the first one fail validation.
+  like the first one fail validation, and the citation-set rule makes a note
+  that cites anything more fail too.
 
 **Notes**
 
