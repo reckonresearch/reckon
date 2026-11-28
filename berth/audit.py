@@ -270,9 +270,13 @@ def extract(cell, measured_dir=None):
                      f"{n} record" + ("" if n == 1 else "s"), "records", cell_file, lines,
                      source, f"records per configuration, {where}; each median, minimum "
                      "and maximum is taken over one configuration's records")
-        fact["config"] = cfg
+        if not uniform:
+            # Only a count that differs between configurations belongs to one.
+            fact["config"] = cfg
         facts.append(fact)
+    rpc_ids = ["records_per_config_min"] + ([] if uniform else ["records_per_config_max"])
     repeated = [c for c in per_config if c[2] >= 2]
+    spread_ids = []
     if repeated:
         for metric, key in (("ttft", "measured_ttft_ms"), ("tpot", "measured_tpot_ms")):
             def rel(c, metric=metric):
@@ -288,6 +292,7 @@ def extract(cell, measured_dir=None):
                          f"{by_id[cfg]['display']}")
             fact["config"] = cfg
             facts.append(fact)
+            spread_ids.append(fact["id"])
 
     # The range of the cell, chosen here so the model never compares figures.
     # Chosen on the exact medians, not the rounded displays; a tie goes to the
@@ -349,7 +354,11 @@ def extract(cell, measured_dir=None):
     for fid, display, what in absent:
         facts.append(_fact(fid, "absent", display, "", cell_file, every, "", what))
 
-    required = ([fid for fid, _, _ in absent] + summary_ids
+    # Required: what the records lack, the range, the repeats behind it, and
+    # what was measured. With the configuration facts these name (see
+    # expected_citations), this is every fact a note should cite, so two
+    # notes on one cell cite the same set.
+    required = ([fid for fid, _, _ in absent] + summary_ids + spread_ids + rpc_ids
                 + ["record_count", "label_silicon", "label_model",
                    "label_silicon_provenance", "label_raw_md5"])
     return {
@@ -360,6 +369,14 @@ def extract(cell, measured_dir=None):
         "facts": facts,
         "required": required,
     }
+
+
+def expected_citations(table):
+    """The ids a note following the instructions cites: required, plus the
+    configuration fact of every required fact that names one."""
+    facts = {f["id"]: f for f in table["facts"]}
+    out = set(table["required"])
+    return out | {facts[i]["config"] for i in out if facts[i].get("config")}
 
 
 def dumps(table):
@@ -518,6 +535,7 @@ def validate(note, table):
             problems.append(Problem(0, 0, fid, "required fact is not cited"))
 
     problems += _median_rule(note, table, facts, cited)
+    problems += _config_rule(note, facts, cited)
 
     dns = span(HEADINGS[1])
     for f in table["facts"]:
@@ -560,6 +578,27 @@ def _sentence(note, at):
             end = m.end()
             break
     return start, end
+
+
+def _config_rule(note, facts, cited):
+    """A cited fact that belongs to one configuration must name it.
+
+    Summary facts, spread facts and a non-uniform records-per-configuration
+    fact carry a `config` field. Each citation of one needs that
+    configuration fact cited in the same sentence, so the reader sees where
+    the figure comes from and every note names the same configurations.
+    """
+    out = []
+    for fid, at in cited:
+        cfg = facts[fid].get("config")
+        if not cfg:
+            continue
+        a, b = _sentence(note, at)
+        if not any(c == cfg and a <= pos < b for c, pos in cited):
+            out.append(Problem(*_pos(note, at), fid,
+                               f"{fid} belongs to one configuration: cite {cfg} in "
+                               "the same sentence"))
+    return out
 
 
 def _median_rule(note, table, facts, cited):

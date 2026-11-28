@@ -54,6 +54,19 @@
   configurations may not rest on one example.
 - The validator rejects a note whose first sentence with the word "median"
   does not cite the records per configuration (both facts when they differ).
+- `spread_ttft_widest` and `spread_tpot_widest` are required citations when
+  the cell has them, and so is `records_per_config_min` (with
+  `records_per_config_max` when the count differs between configurations).
+- The validator rejects a citation of a fact that belongs to one
+  configuration (summary, spread, and records per configuration when not
+  uniform) unless that configuration fact is cited in the same sentence. The
+  message names the missing id. A uniform records-per-configuration fact no
+  longer carries a `config` field.
+- The instructions state both rules and tell the model to cite nothing
+  beyond the required ids and the configurations they name, with no other
+  configuration or per-configuration figure, so two runs cite the same
+  facts. The earlier invitation to cite an optional figure is removed.
+  `audit.expected_citations(table)` returns that set.
 - A test of the exit criterion: one false figure planted in 20 positions
   across every section of a compliant note is rejected 20 of 20, as a bare
   reply and as a rendered note.
@@ -64,6 +77,11 @@
   outside the repository linked back through the local folder layout. They
   are now repository-relative, or prefixed with `--link-base`. Found in
   review of a live note on `a100-80g_llama3-8b` that had passed validation.
+- Two live runs on `a100-80g_llama3-8b` cited different sets of facts: the
+  second cited `config_b1_p2049_o128` and `config_b8_p7681_o128`, the
+  configurations of the two widest spreads, and the first did not. The
+  required spreads and the same-sentence configuration rule above make a note
+  like the first one fail validation.
 
 **Notes**
 

@@ -90,10 +90,21 @@ applied after rounding, so 999.6 ms is shown as `1.00 s`, not as a
 four-figure `1000 ms`.
 
 **Required facts.** `required` lists every absent fact, the four summary
-facts, `record_count`, `label_silicon`, `label_model`,
-`label_silicon_provenance` and `label_raw_md5`. Every other fact can be cited
-but doesn't have to be, though the median rule below makes the
-records-per-configuration facts required in practice. Two runs on one cell print byte-identical tables.
+facts, `spread_ttft_widest` and `spread_tpot_widest` when the cell has them,
+`records_per_config_min` (and `records_per_config_max` when the count
+differs between configurations), `record_count`, `label_silicon`,
+`label_model`, `label_silicon_provenance` and `label_raw_md5`. Two runs on
+one cell print byte-identical tables.
+
+**Configuration-bound facts.** A fact that belongs to one configuration
+carries a `config` field: the summary facts, the spread facts, and the
+records-per-configuration facts when the count is not the same everywhere.
+A uniform count belongs to every configuration, so it carries none.
+
+**The expected citation set.** The required ids plus the configuration fact
+named by each required fact that has one. `audit.expected_citations(table)`
+returns it. A note that follows the instructions cites exactly this set, so
+two notes on one cell cite the same facts however they are worded.
 
 ### 2. Writer (`berth/audit_writer.py`, behind the `audit` extra)
 
@@ -110,9 +121,17 @@ as the only user message. Nothing else from the repository is sent.
 The instructions describe the note as a short reading of the cell for a
 person deciding whether to trust the run. It should state what was measured
 and on what, give the range using the summary facts, say plainly what the
-records do not show, and say where the note stops. It may cite optional facts
-to illustrate a point but should not list them all, because the tool appends
-every configuration.
+records do not show, and say where the note stops. It must not list
+configurations, because the tool appends every one.
+
+The instructions tell the model to cite every required id, to cite the
+configuration fact of every configuration-bound fact in the same sentence,
+and to cite nothing beyond those: no other configuration fact and no
+per-configuration figure (ids beginning `ttft_` or `tpot_`), even to
+illustrate a point. The first two are enforced by the validator (rules 3
+and 9 below). The third is an instruction only: a note that adds an
+optional citation still passes, and its cited set then differs from another
+run's.
 
 The instructions also set three rules about repeated records:
 
@@ -186,6 +205,12 @@ them hold:
    or `?` followed by whitespace, at a blank line, or at a line break before
    a heading or a list item. A note that never writes the word is not held to
    this rule.
+9. Every citation of a configuration-bound fact has that fact's
+   configuration cited in the same sentence, with sentences delimited as in
+   rule 8. Each citation is checked, not only the first. The message names
+   the missing id, for example `'spread_ttft_widest': spread_ttft_widest
+   belongs to one configuration: cite config_b1_p2049_o128 in the same
+   sentence`.
 
 On rejection the command prints each offending token with its line and
 column, and exits 1. It never repairs a note. When writing, one retry is
@@ -327,9 +352,11 @@ line, and that check is the reader's to make.
 In particular, the rules on agreement between repeated records and on claims
 about all configurations are given to the model but not enforced. A note
 that says the repeats agree closely while citing one configuration's minimum
-and maximum, and never the spread facts, passes the validator. The spread
-facts make the honest statement available and cheap to cite. They do not
-make the dishonest one impossible.
+and maximum, as long as it cites the required spread facts somewhere else,
+passes the validator. The spread facts make the honest statement available
+and required. They do not make the dishonest one impossible. Likewise the
+validator does not forbid citations beyond the expected set, so equal cited
+sets across runs rest on the model following the instruction.
 
 ## Tests
 
@@ -346,7 +373,15 @@ rendered note. It checks that links stay repository-relative when the note
 is written outside the repository, that `--link-base` prefixes every link,
 and that a link that disagrees with the header's link base is rejected. It
 checks the median rule on all seven cells, and on synthetic cells where the
-records per configuration differ and where no configuration repeats. It checks that the instructions state the
+records per configuration differ and where no configuration repeats. It
+checks that the spread facts are required when they exist, that every
+configuration-bound fact without its configuration in the same sentence is
+rejected by name (including when the configuration is moved to another
+sentence, and on a second citation), and that two differently worded
+compliant notes on each cell cite equal id sets, equal to the expected
+citation set. It reproduces the live repeat failure: a note that leaves out
+the configurations of the two widest spreads is rejected. It checks that
+the instructions state the
 number-word rule before the note rules and list every rejected word, that
 the forbidden example is rejected and the given one passes, and that
 `--save-rejected` writes the last reply and its problems only on a final

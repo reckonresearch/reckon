@@ -69,9 +69,10 @@ def compliant_note(t, variant=0):
     """A reply that follows the instructions, as a well-behaved model would.
 
     It reads the cell rather than listing it: what was measured and on what,
-    the range from the summary facts, one optional figure for illustration,
-    what the records do not show, and where the note stops. Both variants
-    cite the same facts in different words.
+    the range from the summary facts, the records behind each median and the
+    widest spreads, what the records do not show, and where the note stops.
+    It cites the required facts and the configurations they name, nothing
+    else. Both variants cite the same facts in different words.
     """
     f = _facts(t)
 
@@ -79,12 +80,10 @@ def compliant_note(t, variant=0):
         return f"{f[i]['display']} [{i}]"
 
     tl, th, pl, ph = SUMMARY
-    configs = [x["id"] for x in t["facts"] if x["id"].startswith("config_")]
-    mid = configs[len(configs) // 2]
-    mid_ttft = "ttft_median_" + mid[len("config_"):]
     absent = [x["id"] for x in t["facts"] if x["kind"] == "absent"]
     lo, hi = audit.RECORDS_PER_CONFIG
-    rpc = c(lo) if f[lo]["display"] == f[hi]["display"] else f"{c(lo)} to {c(hi)}"
+    rpc = (c(lo) if hi not in t["required"]
+           else f"{c(lo)} at {c(f[lo]['config'])} to {c(hi)} at {c(f[hi]['config'])}")
     st, sp = "spread_ttft_widest", "spread_tpot_widest"
     if variant == 0:
         shows = [
@@ -95,8 +94,7 @@ def compliant_note(t, variant=0):
             f"runs from {c(tl)} at "
             f"{c(f[tl]['config'])} to {c(th)} at {c(f[th]['config'])}. Median time per "
             f"output token runs from {c(pl)} at {c(f[pl]['config'])} to {c(ph)} at "
-            f"{c(f[ph]['config'])}. In between, {c(mid)} gives a median time to first "
-            f"token of {c(mid_ttft)}.",
+            f"{c(f[ph]['config'])}.",
             "",
             f"Repeated records differ by at most {c(st)} in time to first token, at "
             f"{c(f[st]['config'])}, and by at most {c(sp)} in time per output token, "
@@ -113,8 +111,7 @@ def compliant_note(t, variant=0):
             f"Median TTFT, over {rpc} per configuration, spans {c(tl)} "
             f"({c(f[tl]['config'])}) to {c(th)} "
             f"({c(f[th]['config'])}); median TPOT spans {c(pl)} ({c(f[pl]['config'])}) "
-            f"to {c(ph)} ({c(f[ph]['config'])}). For one middle point, {c(mid)}, "
-            f"median TTFT is {c(mid_ttft)}.",
+            f"to {c(ph)} ({c(f[ph]['config'])}).",
             "",
             f"The widest spread between repeated records is {c(st)} for TTFT "
             f"({c(f[st]['config'])}) and {c(sp)} for TPOT ({c(f[sp]['config'])}).",
@@ -190,6 +187,7 @@ def test_facts_table_shape(cell, tables):
         if f["kind"] == "absent":
             assert not any(ch.isdigit() for ch in f["display"])
     assert set(t["required"]) == absent | set(SUMMARY) | {
+        "spread_ttft_widest", "spread_tpot_widest", "records_per_config_min",
         "record_count", "label_silicon", "label_model", "label_silicon_provenance",
         "label_raw_md5"}
     assert _facts(t)["label_raw_md5"]["display"] == entry["raw_md5"]
@@ -341,7 +339,11 @@ def _resolve_repeats(fact):
             v = [r[key] for _, r in g[1]]
             return (max(v) - min(v)) / statistics.median(v)
         cfg, rows = max((g for g in groups if len(g[1]) > 1), key=rel)
-    ok = fact["config"] == cfg and fact["lines"] == [n_ for n_, _ in rows]
+    uniform = len({len(r) for _, r in groups}) == 1
+    if fid.startswith("records_per_config_") and uniform:
+        ok = "config" not in fact and fact["lines"] == [n_ for n_, _ in rows]
+    else:
+        ok = fact["config"] == cfg and fact["lines"] == [n_ for n_, _ in rows]
     if fid.startswith("records_per_config_"):
         return ok and fact["display"] == f"{n} records"
     return ok and fact["display"] == expected_percent(rel((cfg, rows)))
@@ -1155,7 +1157,11 @@ def test_repeat_facts_match_an_independent_recomputation(cell, tables):
     for fid in ("records_per_config_min", "records_per_config_max",
                 "spread_ttft_widest", "spread_tpot_widest"):
         assert _resolve(f[fid]), fid
-        assert fid not in t["required"]
+    # Every cell in the corpus has two records per configuration.
+    assert {"spread_ttft_widest", "spread_tpot_widest",
+            "records_per_config_min"} <= set(t["required"])
+    assert "records_per_config_max" not in t["required"]
+    assert "config" not in f["records_per_config_min"]
 
 
 def test_records_per_config_names_the_extremes_when_they_differ(tmp_path):
@@ -1182,10 +1188,14 @@ def test_records_per_config_names_the_extremes_when_they_differ(tmp_path):
     # When the two differ, the first median sentence must cite both.
     note = compliant_note(t)
     assert audit.validate(note, t) == []
-    only_min = note.replace(" to 3 records [records_per_config_max]", "", 1)
+    assert {"records_per_config_min", "records_per_config_max"} <= set(t["required"])
+    hi_cfg = f["records_per_config_max"]["config"]
+    tail = f" to 3 records [records_per_config_max] at {f[hi_cfg]['display']} [{hi_cfg}]"
+    only_min = note.replace(tail, "", 1)
     assert only_min != note
-    [prob] = audit.validate(only_min, t)
-    assert "records_per_config_max" in prob.reason
+    probs = audit.validate(only_min, t)
+    assert any("records_per_config_max" in p.reason and "median" in p.token.lower()
+               for p in probs), reasons(probs)
 
 
 def test_a_cell_with_no_repeats_says_so_and_has_no_spread(tmp_path):
@@ -1205,6 +1215,9 @@ def test_a_cell_with_no_repeats_says_so_and_has_no_spread(tmp_path):
     f = _facts(audit.extract(str(cell)))
     assert "spread_ttft_widest" not in f and "spread_tpot_widest" not in f
     assert f["absent_repeats"]["kind"] == "absent"
+    t = audit.extract(str(cell))
+    assert "absent_repeats" in t["required"]
+    assert not [i for i in t["required"] if i.startswith("spread_")]
     assert f["records_per_config_max"]["display"] == "1 record"
 
 
@@ -1239,10 +1252,12 @@ def test_the_first_median_without_records_per_config_is_rejected(tables):
             moved = cut.replace("## Where this stops\n\n",
                                 f"## Where this stops\n\nEach configuration holds {rpc}. ",
                                 1)
-            for bad in (cut, moved):
+            # Cut, it is also an uncited required fact; moved, only misplaced.
+            for bad, also in ((cut, ["records_per_config_min"]), (moved, [])):
                 problems = audit.validate(bad, t)
-                assert len(problems) == 1, reasons(problems)
-                [p] = problems
+                assert [x.token for x in problems
+                        if x.reason == "required fact is not cited"] == also
+                [p] = [x for x in problems if x.reason != "required fact is not cited"]
                 assert p.token.lower() == "median" and "records per configuration" in \
                     p.reason
                 assert bad.splitlines()[p.line - 1][p.col - 1:].lower().startswith("median")
@@ -1320,3 +1335,142 @@ def test_exit_criterion_a_false_figure_in_20_positions_is_rejected_20_of_20(tabl
         rejected += 1
     assert rejected == 20
     assert sections == set(audit.HEADINGS) | {audit.UNVERIFIED}
+
+
+# --------------------------------------------------------------------------
+# Two runs must cite the same facts: required spreads, and configurations
+# named in the sentence of the fact that belongs to them
+# --------------------------------------------------------------------------
+
+CONFIG_BOUND = SUMMARY + ("spread_ttft_widest", "spread_tpot_widest")
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_spread_facts_are_required_when_they_exist(cell, tables):
+    t = tables[cell]
+    for fid in ("spread_ttft_widest", "spread_tpot_widest"):
+        assert fid in t["required"]
+        note = compliant_note(t)
+        a, b = audit._sentence(note, note.index(f"[{fid}]"))
+        dropped = note[:a] + note[b:]
+        assert f"[{fid}]" not in dropped
+        assert fid in [p.token for p in audit.validate(dropped, t)
+                       if p.reason == "required fact is not cited"]
+
+
+def _without_config(note, fid, cfg, display, elsewhere=False):
+    """Remove the config citation from the sentence that cites fid (every
+    occurrence, since two facts there may share it); optionally put it in a
+    sentence of its own after the section."""
+    a, b = audit._sentence(note, note.index(f"[{fid}]"))
+    cite = f"{display} [{cfg}]"
+    sentence = note[a:b]
+    assert cite in sentence, (fid, sentence)
+    out = note[:a] + sentence.replace(cite, "that configuration") + note[b:]
+    if elsewhere:
+        out = out.replace("\n\n## What the run does not show",
+                          f" It is {cite}.\n\n## What the run does not show", 1)
+    return out
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_a_config_bound_fact_without_its_configuration_is_rejected(cell, tables):
+    t = tables[cell]
+    f = _facts(t)
+    for variant in (0, 1):
+        note = compliant_note(t, variant)
+        assert audit.validate(note, t) == []
+        for fid in CONFIG_BOUND:
+            cfg = f[fid]["config"]
+            for elsewhere in (False, True):
+                bad = _without_config(note, fid, cfg, f[cfg]["display"], elsewhere)
+                problems = [p for p in audit.validate(bad, t) if "belongs to one" in p.reason]
+                # Only fid, or fid and a fact in its sentence sharing its config.
+                assert all(f[p.token]["config"] == cfg for p in problems), reasons(problems)
+                [p] = [p for p in problems if p.token == fid]
+                assert p.reason == (f"{fid} belongs to one configuration: cite {cfg} "
+                                    "in the same sentence")
+                assert bad.splitlines()[p.line - 1][p.col - 1:].startswith(f"[{fid}]")
+
+
+def test_a_second_citation_needs_its_configuration_too(tables):
+    t = tables[CELLS[0]]
+    f = _facts(t)
+    fid = "spread_ttft_widest"
+    extra = f" Again, {f[fid]['display']} [{fid}]."
+    note = compliant_note(t).replace("\n\n## What the run does not show",
+                                     extra + "\n\n## What the run does not show", 1)
+    [p] = audit.validate(note, t)
+    assert p.token == fid and f[fid]["config"] in p.reason
+
+
+def test_a_uniform_count_names_no_configuration(tables):
+    t = tables[CELLS[0]]
+    f = _facts(t)
+    assert "config" not in f["records_per_config_min"]
+    assert "config" not in f["records_per_config_max"]
+    note = compliant_note(t)
+    assert "[records_per_config_min]" in note and audit.validate(note, t) == []
+
+
+def test_a_non_uniform_count_needs_its_configuration(tmp_path):
+    entries = json.loads(MANIFEST.read_text())
+    entry = dict(next(e for e in entries if Path(e["file"]).stem == CELLS[0]))
+    lines = (ROOT / entry["file"]).read_text().splitlines()
+    lines.append(lines[0])
+    cell = tmp_path / Path(entry["file"]).name
+    cell.write_text("\n".join(lines) + "\n")
+    entry["n"] = len(lines)
+    (tmp_path / "manifest.json").write_text(json.dumps([entry], indent=2))
+    t = audit.extract(str(cell))
+    f = _facts(t)
+    note = compliant_note(t)
+    assert audit.validate(note, t) == []
+    for fid in audit.RECORDS_PER_CONFIG:
+        cfg = f[fid]["config"]
+        bad = _without_config(note, fid, cfg, f[cfg]["display"])
+        assert fid in [p.token for p in audit.validate(bad, t) if "belongs to one" in p.reason]
+
+
+@pytest.mark.parametrize("cell", CELLS)
+def test_two_differently_worded_notes_cite_equal_id_sets(cell, tables):
+    t = tables[cell]
+    a, b = compliant_note(t, 0), compliant_note(t, 1)
+    assert a != b
+    assert audit.word_count(a) != audit.word_count(b)
+    assert audit.validate(a, t) == [] and audit.validate(b, t) == []
+    ids_a = {i for i, _, _ in audit.citations(a, t)}
+    ids_b = {i for i, _, _ in audit.citations(b, t)}
+    assert ids_a == ids_b == audit.expected_citations(t)
+    f = _facts(t)
+    for fid in CONFIG_BOUND:
+        assert f[fid]["config"] in ids_a
+
+
+def test_the_live_repeat_failure_now_fails_the_note_that_skipped_the_configurations(tables):
+    """Run 2 cited the configurations of the two widest spreads; run 1 did not.
+    A run-1 style note is now rejected, so both accepted runs cite them."""
+    t = tables[CELLS[0]]
+    f = _facts(t)
+    run2 = compliant_note(t, 0)
+    run1 = run2
+    for fid in ("spread_ttft_widest", "spread_tpot_widest"):
+        cfg = f[fid]["config"]
+        run1 = _without_config(run1, fid, cfg, f[cfg]["display"])
+    assert {f["spread_ttft_widest"]["config"], f["spread_tpot_widest"]["config"]} == {
+        "config_b1_p2049_o128", "config_b8_p7681_o128"}
+    assert audit.validate(run2, t) == []
+    missing = {p.token for p in audit.validate(run1, t) if "belongs to one" in p.reason}
+    assert missing == {"spread_ttft_widest", "spread_tpot_widest"}
+
+
+def test_the_instructions_state_the_citation_set_rules():
+    text = w.INSTRUCTIONS
+    assert "spread_ttft_widest and spread_tpot_widest whenever the table has them" in text
+    assert 'Some facts carry a "config" field' in text
+    assert "cite the configuration fact it names in the same sentence" in text
+    assert "Cite nothing beyond the required ids and the configuration facts they name" \
+        in text
+    assert "no per-configuration figure" in text and "every note on a cell cites the same" \
+        in text
+    assert "illustrate a point, such as one" not in text  # the old invitation is gone
