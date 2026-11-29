@@ -362,6 +362,90 @@ def cmd_versus(args):
     return 0
 
 
+def cmd_audit(args):
+    """Write, print or check a one-page audit note for one measured cell.
+
+    Reads published records only. The facts table and the validator need no
+    extra and no network; writing a note calls a model and needs the `audit`
+    extra and ANTHROPIC_API_KEY. Exits with the code rather than returning
+    it, because a rejected note has to fail a script that runs this.
+    """
+    import datetime
+    import json as _json
+    from pathlib import Path
+
+    from berth import audit
+
+    def usage(msg):
+        # Exit 2 rather than SystemExit(msg)'s 1, which is the rejected-note code.
+        print(msg, file=sys.stderr)
+        raise SystemExit(audit.EXIT_USAGE)
+
+    if args.validate:
+        if (not args.facts or args.cell or args.facts_only or args.out
+                or args.save_rejected or args.link_base is not None):
+            usage("usage: berth audit --validate NOTE --facts FACTS [--raw]")
+        table = _json.loads(Path(args.facts).read_text())
+        problems = audit.validate_text(Path(args.validate).read_text(), table,
+                                       raw=args.raw)
+        for prob in problems:
+            print(prob)
+        if problems:
+            print(f"rejected: {len(problems)} problem(s) in {args.validate}")
+            raise SystemExit(audit.EXIT_REJECTED)
+        kind = "bare model reply" if args.raw else "rendered note"
+        print(f"accepted: {args.validate} ({kind}) against the facts for {table['cell']}")
+        raise SystemExit(audit.EXIT_OK)
+
+    if not args.cell:
+        usage("usage: berth audit <cell> [--facts-only | --out PATH]")
+    if args.raw:
+        usage("--raw applies only with --validate")
+    if args.link_base is not None:
+        bad = audit.check_link_base(args.link_base)
+        if bad:
+            usage(bad)
+    try:
+        table = audit.extract(args.cell)
+    except audit.AuditError as e:
+        usage(f"berth audit: {e}")
+    if args.facts_only:
+        if args.save_rejected or args.link_base is not None:
+            usage("--save-rejected and --link-base apply only when writing a note")
+        sys.stdout.write(audit.dumps(table))
+        raise SystemExit(audit.EXIT_OK)
+    if (args.save_rejected and args.out
+            and Path(args.save_rejected).resolve() == Path(args.out).resolve()):
+        usage("--save-rejected and --out must be different paths")
+
+    from berth import audit_writer as w
+    try:
+        note, model_id = w.write(table, w.anthropic_call(w.resolve_model()))
+    except w.Rejected as e:
+        for prob in e.problems:
+            print(prob, file=sys.stderr)
+        print(f"rejected: the model's note failed validation {e.attempts} times. "
+              f"No note was written.", file=sys.stderr)
+        if args.save_rejected:
+            Path(args.save_rejected).write_text(w.rejected_report(e, table))
+            print(f"saved the last raw reply and its problems to {args.save_rejected}",
+                  file=sys.stderr)
+        raise SystemExit(audit.EXIT_REJECTED) from None
+    except (w.MissingExtra, w.ModelError) as e:
+        print(e, file=sys.stderr)
+        raise SystemExit(w.exit_code_for(e)) from None
+
+    md = audit.render(note, table, model=model_id,
+                      generated=datetime.date.today().isoformat(),
+                      link_base=args.link_base)
+    if args.out:
+        Path(args.out).write_text(md)
+        print(f"wrote {args.out}", file=sys.stderr)
+    else:
+        sys.stdout.write(md)
+    raise SystemExit(audit.EXIT_OK)
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="berth",
@@ -444,6 +528,30 @@ def build_parser():
                     help="annual class spend, to pick the instrument")
     ho.add_argument("--share", type=float, default=0.20)
     ho.set_defaults(func=cmd_holdout)
+
+    au = sub.add_parser("audit",
+                        help="write or check a one-page audit note for one measured cell")
+    au.add_argument("cell", nargs="?",
+                    help="a cell name from data/measured/manifest.json, or a path to "
+                         "a cell file")
+    au.add_argument("--facts-only", action="store_true",
+                    help="print the facts table and exit. No extra, no network.")
+    au.add_argument("--out", metavar="PATH", help="write the note to PATH")
+    au.add_argument("--link-base", metavar="URL",
+                    help="prefix every source link with URL, such as a blob URL at a "
+                         "commit. Links are repository-relative without it.")
+    au.add_argument("--validate", metavar="NOTE",
+                    help="check NOTE against --facts and exit. No extra, no network.")
+    au.add_argument("--facts", metavar="FACTS",
+                    help="facts table JSON, as printed by --facts-only")
+    au.add_argument("--raw", action="store_true",
+                    help="with --validate: NOTE is a bare model reply, with no header "
+                         "or appendix. Without it, both must be present and match.")
+    au.add_argument("--save-rejected", metavar="PATH",
+                    help="if the final attempt is rejected, write the model's last raw "
+                         "reply and the validator's problems to PATH, marked as "
+                         "rejected. Nothing is written there otherwise.")
+    au.set_defaults(func=cmd_audit)
 
     ls = sub.add_parser("list", help="list known silicon and models with provenance")
     ls.set_defaults(func=cmd_list)

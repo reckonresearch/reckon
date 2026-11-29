@@ -76,3 +76,11 @@ jobs:
           berth list > /dev/null
           berth estimate --model llama3-8b --batch 8 > /dev/null
           berth pilot --classes .berth/classes.yaml > /dev/null
+      - name: The audit facts and validator run without the audit extra
+        run: |
+          python -c "
+          import importlib.util, sys
+          if importlib.util.find_spec('anthropic'):
+              sys.exit('anthropic is installed; this job proves nothing')"
+          python -m pytest tests/test_audit.py -q
+          berth audit a100-80g_llama3-8b --facts-only > /dev/null

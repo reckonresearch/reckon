@@ -46,6 +46,10 @@ berth-api = "berth.api:main"
 # PyYAML is absent. Both readers must be exercised, so the suite needs the
 # library present and a separate job runs without it.
 dev = ["pytest>=8", "pyyaml>=6"]
+# The client for `berth audit`, the one command that calls a model. Optional
+# and imported only inside the function that makes the call, so the core
+# package and every other command stay standard library only.
+audit = ["anthropic>=2.14,<3"]
 
 [tool.setuptools.packages.find]
 include = ["berth*", "bench*"]

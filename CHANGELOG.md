@@ -1,3 +1,108 @@
+## Unreleased
+
+**Added**
+
+- `berth audit`, a one-page audit note for one measured cell in
+  `data/measured`. The extractor builds a facts table from the cell file and
+  its manifest entry: record counts, configurations, the median, minimum and
+  maximum TTFT and TPOT per configuration, labels, and what the records cannot
+  show. Every fact names its source file and lines.
+- Four summary facts per cell: the lowest and the highest median TTFT across
+  configurations, and the lowest and the highest median TPOT. The extractor
+  chooses them, and each names the configuration it comes from. The required
+  set is now every absent fact, the four summary facts, the record count, the
+  silicon, the model, the silicon provenance and the source hash. Every other
+  fact can be cited but doesn't have to be.
+- Timings are shown with three significant figures, trailing zeros kept, and
+  in seconds from 1000 ms: `12.0 ms`, `185 ms`, `1.72 s`, `11.0 s`.
+- A validator that rejects a body holding a figure not written exactly as a
+  cited fact's display string, a number spelled as a word ("one" is allowed),
+  a missing required citation, an absent fact cited outside "What the run
+  does not show", or a digit under "Unverified". It never repairs a note.
+- A tool-written appendix, "Every configuration", after the model's body:
+  one row per configuration with batch, prompt tokens, output tokens, median
+  TTFT and median TPOT, each linked to its first source line. `--validate`
+  regenerates it from the facts table and rejects a note whose appendix was
+  altered or removed. `--raw` checks a bare model reply instead.
+- The model call, behind a new optional `audit` extra and imported only inside
+  the function that makes it. The instructions ask for a short reading of the
+  cell for a person deciding whether to trust the run. One retry with the
+  validator's errors; a second rejection writes nothing and exits 1. The
+  default model is `claude-opus-5-5`, overridden by `BERTH_AUDIT_MODEL`.
+- `berth audit <cell> --facts-only` and `berth audit --validate NOTE --facts
+  FACTS`, which need no extra and no network.
+- The instructions state the number-word rule before the model writes: never
+  spell a number as a word and never count items in prose. They list every
+  rejected word and give an example ("The records do not show the
+  following.", not "The records do not show three things."). A live run on
+  `a100-80g_llama3-8b` was rejected on both attempts for writing "three".
+- `--save-rejected PATH`. When the final attempt is rejected, the model's last
+  raw reply and the validator's problems are written to PATH under a first
+  line that reads `REJECTED, not a valid note`. Nothing is written there
+  otherwise.
+- `--link-base URL`, which prefixes every source link, for example with a
+  blob URL at a commit. The header names the link base, and `--validate`
+  requires every link in the body and the appendix to match it.
+- Facts for the records behind each median: `records_per_config_min` and
+  `records_per_config_max` across the cell, and `spread_ttft_widest` and
+  `spread_tpot_widest`, the widest relative spread between repeated records
+  ((maximum - minimum) / median at one configuration), each naming its
+  configuration. A cell with no repeated configuration gets the absent fact
+  `absent_repeats` instead of the spread facts.
+- The instructions say that a statement about agreement between repeated
+  records must cite the spread facts, and that a statement about all
+  configurations may not rest on one example.
+- The validator rejects a note whose first sentence with the word "median"
+  does not cite the records per configuration (both facts when they differ).
+- `spread_ttft_widest` and `spread_tpot_widest` are required citations when
+  the cell has them, and so is `records_per_config_min` (with
+  `records_per_config_max` when the count differs between configurations).
+- The validator rejects a citation of a fact that belongs to one
+  configuration (summary, spread, and records per configuration when not
+  uniform) unless that configuration fact is cited in the same sentence. The
+  message names the missing id. A uniform records-per-configuration fact no
+  longer carries a `config` field.
+- The instructions state both rules and tell the model to cite nothing
+  beyond the required ids and the configurations they name, with no other
+  configuration or per-configuration figure, so two runs cite the same
+  facts. The earlier invitation to cite an optional figure is removed.
+  `audit.expected_citations(table)` returns that set.
+- The validator enforces the citation set: a citation of any fact outside
+  `audit.expected_citations(table)` is rejected with a message naming the id
+  and saying the appendix covers every per-configuration figure. This also
+  rules out the optional labels (`label_source`, `label_precision`) and the
+  record facts outside the required set (`schema`, `batch_sizes`,
+  `prompt_tokens`, `output_tokens`). The instructions say it is enforced.
+- The tool-written header states that context instead: rows for schema,
+  source, precision, batch sizes, prompt tokens and output tokens, each its
+  fact's display string linked to its first source line with the fact id as
+  the link title. `--validate` requires each row exactly once and equal to
+  what the facts table produces. The instructions tell the model the header
+  states them, so the note should not restate them.
+- A test of the exit criterion: one false figure planted in 20 positions
+  across every section of a compliant note is rejected 20 of 20, as a bare
+  reply and as a rendered note.
+
+**Fixed**
+
+- Source links were computed relative to the `--out` path, so a note written
+  outside the repository linked back through the local folder layout. They
+  are now repository-relative, or prefixed with `--link-base`. Found in
+  review of a live note on `a100-80g_llama3-8b` that had passed validation.
+- Two live runs on `a100-80g_llama3-8b` cited different sets of facts: the
+  second cited `config_b1_p2049_o128` and `config_b8_p7681_o128`, the
+  configurations of the two widest spreads, and the first did not. The
+  required spreads and the same-sentence configuration rule above make a note
+  like the first one fail validation, and the citation-set rule makes a note
+  that cites anything more fail too.
+
+**Notes**
+
+- No sampling parameter is sent. The current model rejects `temperature`, so
+  the prose can vary between runs; the figures cannot, because only the
+  table's display strings pass the validator.
+- The core package still has no dependencies.
+
 ## v0.8.0
 
 The placement API, and a delivery path that was written and unreachable.
