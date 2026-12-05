@@ -529,3 +529,4 @@ a.fig:hover { color: var(--accent); border-bottom-color: var(--accent); }
   background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
   background-position: calc(100% - 9px) 55%, calc(100% - 4px) 55%; background-size: 5px 5px; background-repeat: no-repeat;
 }
+.raw td a.prov { color: var(--paper); }
