@@ -1,13 +1,20 @@
-"""Build the data file the Chip Arena console renders.
+"""Build the data files the Chip Arena console renders.
 
-WHY a frozen file rather than a live service. The console is a static site, and
-a figure on it must be checkable against a record at a fixed commit. Every
-number here is computed by this script from data/measured/ and from the same
-fleet table and estimator the berth CLI uses, then written once. The page does
-arithmetic on nothing.
+WHY frozen files rather than a live service. The console is a static site, and
+a figure on it must be checkable against a record at a fixed commit. This
+script copies every measured record, every hourly price and every berth
+estimate the console can show into JSON, once. The page then ranks those
+records for whatever deadline the visitor sets, with the same rules this
+script states and tests below; tools/gen_arena_data.py --explain prints the
+same arithmetic in Python, record by record.
 
 Run from the repository root:
     python3 tools/gen_arena_data.py
+
+It writes three files:
+    arena/src/data/arena.json        records, prices, presets, preset estimates
+    arena/public/estimates.json      berth estimates for the custom form, loaded on demand
+    arena/test/fixtures/boards.json  boards computed here, which the page's tests must match
 
 Definitions, stated once so the page can quote them:
 
@@ -19,8 +26,10 @@ Definitions, stated once so the page can quote them:
   output tokens it delivers per hour at that batch size, from the slower
   record's time per output token. This is berth's own cost formula with a
   measured time in place of a predicted one.
-- Each chip runs at the batch size, no larger than the workload's number of
-  declared maximum per device, that is cheapest while meeting both deadlines.
+- The hourly price is a dated quote from data/prices.json where one exists,
+  and berth's list price otherwise, labeled as not a quote.
+- Each chip runs at the batch size per device, no larger than the workload's
+  declared maximum, that is cheapest while meeting both deadlines.
 - Measured and estimated rows are never ranked together. A measured first-token
   time includes waiting behind the other requests in the batch; berth's
   estimate is one request's service time. They are different quantities.
@@ -29,8 +38,8 @@ Definitions, stated once so the page can quote them:
 import argparse
 import datetime as dt
 import json
-import re
 import math
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -44,9 +53,21 @@ from berth.workload import MODELS, WorkloadSpec, profile  # noqa: E402
 
 REPO_URL = "https://github.com/reckonresearch/reckon"
 MEASURED_DIR = ROOT / "data" / "measured"
+PRICES_FILE = ROOT / "data" / "prices.json"
+OUT_DATA = ROOT / "arena" / "src" / "data" / "arena.json"
+OUT_GRID = ROOT / "arena" / "public" / "estimates.json"
+OUT_FIXTURE = ROOT / "arena" / "test" / "fixtures" / "boards.json"
+
 BATCHES = [1, 4, 8, 16, 32]
-PROMPT_BUCKETS = [512, 2048, 7680]
 QUALITY_FLOOR = "bf16"
+# A custom workload uses a measured setting only when its prompt and output
+# lengths are each within this factor of the measured ones. Further away, it
+# gets berth's estimates and no ranking.
+SNAP_FACTOR = 2.0
+# The lengths the custom form offers. berth is run at each, for every chip,
+# model and batch size, so an estimate is never interpolated.
+FORM_PROMPTS = [256, 512, 1024, 2048, 4096, 7680, 16384, 32768]
+FORM_OUTPUTS = [64, 128, 256, 512, 1024]
 
 VENDOR = {
     "h100-sxm": "NVIDIA", "h100-pcie": "NVIDIA", "h200-sxm": "NVIDIA",
@@ -90,6 +111,16 @@ WORKLOADS = [
      "ttft_ms": 8000, "tpot_ms": 40},
 ]
 
+# Deadline pairs the fixture also checks, so the page's ranking is tested
+# away from the presets as well as at them.
+FIXTURE_DEADLINES = [(300, 10), (100, 50), (2000, 100), (500, 25), (8000, 200)]
+FIXTURE_CUSTOM = [
+    {"id": "custom", "model": "qwen3-30b-a3b", "prompt": 2048, "output": 256,
+     "max_batch": 16, "ttft_ms": 1000, "tpot_ms": 40},
+    {"id": "custom", "model": "llama3-8b", "prompt": 512, "output": 256,
+     "max_batch": 4, "ttft_ms": 200, "tpot_ms": 30},
+]
+
 
 def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
@@ -102,7 +133,10 @@ def pinned_commit():
     corpus there is byte-identical to the one this file was built from.
     """
     ref = "origin/main"
-    commit = git("rev-parse", ref)
+    try:
+        commit = git("rev-parse", "--verify", "--quiet", ref)
+    except subprocess.CalledProcessError:
+        sys.exit("origin/main is not in this clone; run `git fetch origin main` first")
     if subprocess.run(["git", "diff", "--quiet", ref, "--", "data/measured"],
                       cwd=ROOT).returncode != 0:
         sys.exit("data/measured differs from origin/main; links would not match")
@@ -110,7 +144,7 @@ def pinned_commit():
 
 
 def price_history(commit):
-    """For each chip: the date its hourly price last changed, and its line.
+    """For each chip: the date its list price last changed, and its line.
 
     Walks every commit that touched berth/silicon.py up to the pinned commit
     and notes when each chip's base_price_hr value differs from the commit
@@ -132,13 +166,54 @@ def price_history(commit):
     for name, day in out.items():
         line = next((i for i, l in enumerate(final, 1) if f'SiliconProfile("{name}"' in l), None)
         if line:
-            result[name] = {"price_set": day,
-                            "price_url": f"{REPO_URL}/blob/{commit}/berth/silicon.py#L{line}"}
+            result[name] = {"date": day,
+                            "url": f"{REPO_URL}/blob/{commit}/berth/silicon.py#L{line}"}
     return result
 
 
-def bucket(p):
-    return min(PROMPT_BUCKETS, key=lambda b: abs(b - p))
+def load_quotes(path=PRICES_FILE):
+    """data/prices.json, checked. A bad entry stops the build rather than
+    silently falling back to a list price the reader thinks is a quote."""
+    doc = json.loads(path.read_text())
+    quotes = {}
+    for q in doc.get("quotes", []):
+        s = q.get("silicon")
+        problems = []
+        if s not in FLEET:
+            problems.append("unknown silicon")
+        if s in quotes:
+            problems.append("a second quote for the same chip")
+        if not q.get("provider"):
+            problems.append("no provider")
+        if not (isinstance(q.get("usd_per_hr"), (int, float)) and q["usd_per_hr"] > 0):
+            problems.append("usd_per_hr must be a positive number")
+        if not str(q.get("url", "")).startswith("https://"):
+            problems.append("url must be https")
+        try:
+            dt.date.fromisoformat(q.get("date_quoted", ""))
+        except (TypeError, ValueError):
+            problems.append("date_quoted must be YYYY-MM-DD")
+        if problems:
+            sys.exit(f"{path.name}: {s}: " + "; ".join(problems))
+        quotes[s] = q
+    return quotes
+
+
+def prices(history, quotes):
+    """The hourly price each chip is ranked at, with where it came from."""
+    out = {}
+    for name, hw in FLEET.items():
+        q = quotes.get(name)
+        if q:
+            out[name] = {"usd_per_hr": q["usd_per_hr"], "basis": "quote",
+                         "provider": q["provider"], "tier": q.get("tier"),
+                         "availability": q.get("availability"),
+                         "listed_as": q.get("listed_as"), "url": q["url"],
+                         "date": q["date_quoted"]}
+        else:
+            out[name] = {"usd_per_hr": hw.base_price_hr, "basis": "list",
+                         "url": history[name]["url"], "date": history[name]["date"]}
+    return out
 
 
 def load_cells():
@@ -172,121 +247,113 @@ def r4(x):
     return None if x is None or not math.isfinite(x) else round(x, 4)
 
 
-def setting_records(cell, w, batch):
+def log_distance(a, b):
+    return abs(math.log(a / b))
+
+
+def snap(w, cells):
+    """The measured prompt and output lengths a workload is read at.
+
+    A preset is defined on a measured setting. A custom workload moves to the
+    nearest measured setting for its model if both lengths are within
+    SNAP_FACTOR of it, and the page says so. Otherwise there is none, and only
+    estimates are shown.
+    """
+    pairs = sorted({(r["avg_prompt_tokens"], r["avg_output_tokens"])
+                    for c in cells if c["model"] == w["model"] for r in c["records"]})
+    if not pairs:
+        return None
+    # Runs record the same setting a few tokens apart (512, 513, 514).
+    if any(abs(p - w["prompt"]) <= 8 and o == w["output"] for p, o in pairs):
+        return {"prompt": w["prompt"], "output": w["output"]}
+    lim = math.log(SNAP_FACTOR) + 1e-9
+    near = [p for p in pairs if log_distance(p[0], w["prompt"]) <= lim
+            and log_distance(p[1], w["output"]) <= lim]
+    if not near:
+        return None
+    # Nearest in prompt, then output; a tie goes to the longer, slower setting.
+    best = min(near, key=lambda p: (round(log_distance(p[0], w["prompt"]), 9),
+                                    round(log_distance(p[1], w["output"]), 9),
+                                    -p[0], -p[1]))
+    prompt = min(p for p, o in pairs if o == best[1] and abs(p - best[0]) <= 8)
+    return {"prompt": prompt, "output": best[1]}
+
+
+def setting_records(cell, at, batch):
+    """Records at one batch size and one measured setting. Measured prompt
+    lengths vary by a few tokens between runs (512, 514), so a record belongs
+    to the setting when it is within 8 tokens of it."""
     return [r for r in cell["records"]
-            if r["batch"] == batch and r["avg_output_tokens"] == w["output"]
-            and bucket(r["avg_prompt_tokens"]) == w["prompt"]
-            and abs(r["avg_prompt_tokens"] - w["prompt"]) <= 8]
+            if r["batch"] == batch and r["avg_output_tokens"] == at["output"]
+            and abs(r["avg_prompt_tokens"] - at["prompt"]) <= 8]
 
 
-def measured_row(cell, w, blob):
-    price = FLEET[cell["silicon"]].base_price_hr
+def measured_row(cell, w, at, price):
     tried = []
     for b in BATCHES:
         if b > w["max_batch"]:
             continue
-        recs = setting_records(cell, w, b)
+        recs = setting_records(cell, at, b)
         if not recs:
             continue
         slow_ttft = max(r["measured_ttft_ms"] for r in recs)
         slow_tpot = max(r["measured_tpot_ms"] for r in recs)
         fast_tpot = min(r["measured_tpot_ms"] for r in recs)
         tried.append({
-            "batch": b,
-            "ttft_ms": slow_ttft, "tpot_ms": slow_tpot,
+            "batch": b, "ttft_ms": slow_ttft, "tpot_ms": slow_tpot,
             "tokens_per_s": b / (slow_tpot / 1000.0),
             "cost": cost_per_m(price, 1, b, slow_tpot),
             "cost_low": cost_per_m(price, 1, b, fast_tpot),
             "meets": slow_ttft <= w["ttft_ms"] and slow_tpot <= w["tpot_ms"],
-            "records": [{
-                "line": r["_line"],
-                "url": f"{blob}/{cell['file']}#L{r['_line']}",
-                "prompt_tokens": r["avg_prompt_tokens"],
-                "output_tokens": r["avg_output_tokens"],
-                "batch": r["batch"],
-                "ttft_ms": r["measured_ttft_ms"], "tpot_ms": r["measured_tpot_ms"],
-                "on_time": (r["measured_ttft_ms"] <= w["ttft_ms"]
-                            and r["measured_tpot_ms"] <= w["tpot_ms"]),
-            } for r in recs],
+            "lines": [r["_line"] for r in recs],
         })
     if not tried:
         return None
     meeting = [t for t in tried if t["meets"]]
     chosen = min(meeting, key=lambda t: t["cost"]) if meeting else tried[0]
-    reason = None
     if cell["precision"] != QUALITY_FLOOR:
-        reason = (f"Runs {cell['precision']} weights. The declared quality floor "
-                  f"is {QUALITY_FLOOR}, and quality was not measured.")
+        why = "quality"
     elif not meeting:
-        t = tried[0]  # the lowest batch is the fastest this chip gets
-        misses = []
-        if t["ttft_ms"] > w["ttft_ms"]:
-            misses.append(f"first token {t['ttft_ms']:.0f} ms against "
-                          f"{w['ttft_ms']} ms")
-        if t["tpot_ms"] > w["tpot_ms"]:
-            misses.append(f"{t['tpot_ms']:.1f} ms per token against "
-                          f"{w['tpot_ms']} ms")
-        reason = f"Cannot meet this deadline even at batch {t['batch']}: " + \
-                 " and ".join(misses) + "."
-    feasible = reason is None
+        why = "deadline"
+    else:
+        why = None
     cheapest_any = min(tried, key=lambda t: t["cost"])
     return {
         "silicon": cell["silicon"], "cell": cell["cell"],
-        "label": NAME[cell["silicon"]] + ("" if cell["precision"] == QUALITY_FLOOR
-                                          else f", {cell['precision']}"),
-        "vendor": VENDOR[cell["silicon"]], "provenance": "measured",
-        "precision": cell["precision"], "identity": cell["identity"],
-        "price_hr": price, "devices": 1, "feasible": feasible, "reason": reason,
-        "batch": chosen["batch"],
-        "cost": r4(chosen["cost"]), "cost_low": r4(chosen["cost_low"]),
-        "ttft_ms": r4(chosen["ttft_ms"]), "tpot_ms": r4(chosen["tpot_ms"]),
-        "tokens_per_s": r4(chosen["tokens_per_s"]),
-        "records": chosen["records"],
-        # Every record at every batch tried, so the page can show why this
-        # batch was chosen: larger batches are cheaper until they run late.
-        "ladder": [{"batch": t["batch"], "meets": t["meets"],
-                    "cost": r4(t["cost"]), "records": t["records"]} for t in tried],
-        "unconstrained": {"batch": cheapest_any["batch"],
-                          "cost": r4(cheapest_any["cost"])},
-        "command": (f"python3 tools/gen_arena_data.py --explain {w['id']} "
-                    f"--cell {cell['cell']}"),
+        "precision": cell["precision"], "feasible": why is None, "why": why,
+        "batch": chosen["batch"], "cost": chosen["cost"], "cost_low": chosen["cost_low"],
+        "ttft_ms": chosen["ttft_ms"], "tpot_ms": chosen["tpot_ms"],
+        "tokens_per_s": chosen["tokens_per_s"], "lines": chosen["lines"],
+        "tried": tried,
+        "unconstrained": {"batch": cheapest_any["batch"], "cost": cheapest_any["cost"]},
     }
 
 
-def estimate_row(silicon, w):
+def estimate_ladder(model, prompt, output, silicon, price):
+    """berth's estimate at each batch size: [batch, devices, ttft, tpot,
+    tokens/s, cost] or null where berth finds no layout that fits."""
     hw = FLEET[silicon]
-    model = MODELS[w["model"]]
-    best = None
+    out = []
     for b in BATCHES:
-        if b > w["max_batch"]:
+        sig = profile(WorkloadSpec(model=MODELS[model], avg_prompt_tokens=prompt,
+                                   avg_output_tokens=output, target_batch=b))
+        e = estimate(sig, hw, price)
+        out.append([b, e.n_devices, r4(e.ttft_ms), r4(e.tpot_ms), r4(e.tokens_per_s),
+                    r4(e.cost_per_mtok)] if e.feasible else None)
+    return out
+
+
+def estimate_pick(ladder, w):
+    """The batch an estimate row shows: the cheapest that berth predicts
+    meets both deadlines, else the cheapest of those that fit."""
+    best = None
+    for step in ladder:
+        if step is None or step[0] > w["max_batch"]:
             continue
-        sig = profile(WorkloadSpec(model=model, avg_prompt_tokens=w["prompt"],
-                                   avg_output_tokens=w["output"], target_batch=b))
-        e = estimate(sig, hw, hw.base_price_hr)
-        if not e.feasible:
-            continue
-        cand = {"batch": b, "e": e,
-                "meets": e.ttft_ms <= w["ttft_ms"] and e.tpot_ms <= w["tpot_ms"]}
-        if best is None or (cand["meets"], -e.cost_per_mtok) > (best["meets"], -best["e"].cost_per_mtok):
-            best = cand
-    if best is None:
-        return {"silicon": silicon, "label": NAME[silicon], "vendor": VENDOR[silicon],
-                "provenance": "estimate", "feasible": False,
-                "reason": "berth finds no layout of eight devices or fewer that "
-                          "holds this model and context.",
-                "price_hr": hw.base_price_hr}
-    e, b = best["e"], best["batch"]
-    return {
-        "silicon": silicon, "label": NAME[silicon], "vendor": VENDOR[silicon],
-        "provenance": "estimate", "price_hr": hw.base_price_hr,
-        "devices": e.n_devices, "batch": b,
-        "feasible": best["meets"],
-        "reason": None if best["meets"] else "berth predicts it misses this deadline.",
-        "cost": r4(e.cost_per_mtok), "ttft_ms": r4(e.ttft_ms),
-        "tpot_ms": r4(e.tpot_ms), "tokens_per_s": r4(e.tokens_per_s),
-        "command": (f"berth estimate --model {w['model']} --silicon {silicon} "
-                    f"--batch {b} --prompt {w['prompt']} --output {w['output']} --json"),
-    }
+        meets = step[2] <= w["ttft_ms"] and step[3] <= w["tpot_ms"]
+        if best is None or (meets, -step[5]) > (best[1], -best[0][5]):
+            best = (step, meets)
+    return best
 
 
 def rank_ranges(rows):
@@ -298,59 +365,64 @@ def rank_ranges(rows):
         r["rank_range"] = [better_surely + 1, better_maybe + 1]
 
 
-def build_workload(w, cells, blob):
-    out = {k: v for k, v in w.items() if k != "unsupported"}
-    out["prompt_tokens"] = out.pop("prompt")
-    out["output_tokens"] = out.pop("output")
-    if w.get("unsupported"):
-        out.update(unsupported=w["unsupported"], ranked=[], unranked=[],
-                   estimates=[], not_run=sorted(FLEET))
-        return out
-    measured = [measured_row(c, w, blob) for c in cells if c["model"] == w["model"]]
-    measured = [m for m in measured if m]
+def board(w, cells, price_of):
+    """One workload's board, in the projection the page's tests compare."""
+    at = snap(w, cells)
+    mine = [c for c in cells if c["model"] == w["model"]]
+    measured = [m for m in (measured_row(c, w, at, price_of[c["silicon"]])
+                            for c in mine) if m] if at else []
     ranked = sorted([m for m in measured if m["feasible"]], key=lambda r: r["cost"])
     for i, r in enumerate(ranked, start=1):
         r["rank"] = i
-        r["premium"] = r4(r["cost"] / ranked[0]["cost"])
+        r["premium"] = r["cost"] / ranked[0]["cost"]
     rank_ranges(ranked)
     unranked = sorted([m for m in measured if not m["feasible"]], key=lambda r: r["cost"])
     have = {m["silicon"] for m in measured if m["precision"] == QUALITY_FLOOR}
-    estimates = sorted((estimate_row(s, w) for s in FLEET if s not in have),
-                       key=lambda r: (not r["feasible"], r.get("cost") or 1e9))
-    out.update(ranked=ranked, unranked=unranked, estimates=estimates,
-               not_run=sorted(s for s in FLEET if s not in have))
-    out["picks"] = picks(ranked, measured)
-    out["runs"] = sum(len(c["records"]) for c in cells if c["model"] == w["model"])
-    return out
-
-
-def picks(ranked, measured):
-    if not ranked:
-        return None
-    cheapest = ranked[0]
-    fastest = min(ranked, key=lambda r: r["tpot_ms"])
+    estimates = []
+    for s in FLEET:
+        if s in have:
+            continue
+        pick = estimate_pick(estimate_ladder(w["model"], w["prompt"], w["output"],
+                                             s, price_of[s]), w)
+        estimates.append({"silicon": s, "batch": pick[0][0] if pick else None,
+                          "feasible": bool(pick and pick[1]),
+                          "cost": pick[0][5] if pick else None})
+    estimates.sort(key=lambda r: (not r["feasible"], r["cost"] if r["cost"] is not None else 1e9))
     floor = [m for m in measured if m["precision"] == QUALITY_FLOOR]
-    overall = min(floor, key=lambda m: m["unconstrained"]["cost"])
-    return {"cheapest": cheapest["silicon"], "fastest": fastest["silicon"],
-            "overall": overall["silicon"],
-            "overall_cost": overall["unconstrained"]["cost"],
-            "overall_batch": overall["unconstrained"]["batch"]}
+    picks = None
+    if ranked:
+        fastest = min(ranked, key=lambda r: r["tpot_ms"])
+        overall = min(floor, key=lambda m: m["unconstrained"]["cost"])
+        picks = {"cheapest": ranked[0]["silicon"], "fastest": fastest["silicon"],
+                 "overall": overall["silicon"],
+                 "overall_batch": overall["unconstrained"]["batch"],
+                 "overall_cost": r4(overall["unconstrained"]["cost"])}
+
+    def proj(m):
+        return {"cell": m["cell"], "feasible": m["feasible"], "why": m["why"],
+                "batch": m["batch"], "cost": r4(m["cost"]), "cost_low": r4(m["cost_low"]),
+                "ttft_ms": r4(m["ttft_ms"]), "tpot_ms": r4(m["tpot_ms"]),
+                "lines": m["lines"], "rank": m.get("rank"),
+                "premium": r4(m.get("premium")), "rank_range": m.get("rank_range")}
+    return {"spec": {k: w[k] for k in ("model", "prompt", "output", "max_batch",
+                                       "ttft_ms", "tpot_ms")},
+            "at": at, "ranked": [proj(m) for m in ranked],
+            "unranked": [proj(m) for m in unranked], "estimates": estimates,
+            "not_run": sorted(s for s in FLEET if s not in have), "picks": picks}
 
 
-def chips(cells, workloads, blob, prices):
+def chips(cells, blob, price_of):
     out = {}
     for name, hw in FLEET.items():
         mine = [c for c in cells if c["silicon"] == name]
         out[name] = {
             "silicon": name, "name": NAME[name], "vendor": VENDOR[name],
-            "kind": KIND[hw.silicon_class], **prices[name],
-            "memory_gb": hw.mem_gb, "price_hr": hw.base_price_hr,
-            "measured": bool(mine),
+            "kind": KIND[hw.silicon_class], "memory_gb": hw.mem_gb,
+            "price": price_of[name], "measured": bool(mine),
             "runs": [{
                 "cell": c["cell"], "model": c["model"], "precision": c["precision"],
                 "precision_note": c["precision_note"], "identity": c["identity"],
-                "records": len(c["records"]),
-                "url": f"{blob}/{c['file']}",
+                "records": len(c["records"]), "url": f"{blob}/{c['file']}",
                 "batches": sorted({r["batch"] for r in c["records"]}),
                 "prompt_tokens": sorted({r["avg_prompt_tokens"] for r in c["records"]}),
                 "output_tokens": sorted({r["avg_output_tokens"] for r in c["records"]}),
@@ -359,47 +431,113 @@ def chips(cells, workloads, blob, prices):
     return out
 
 
-def explain(wid, cell_name):
+def cells_out(cells, blob):
+    def r6(x):
+        return round(x, 6)
+    return [{
+        "cell": c["cell"], "silicon": c["silicon"], "model": c["model"],
+        "precision": c["precision"], "precision_note": c["precision_note"],
+        "identity": c["identity"], "file": c["file"], "url": f"{blob}/{c['file']}",
+        # line, batch, prompt tokens, output tokens, first token ms, ms per token
+        "records": [[r["_line"], r["batch"], r["avg_prompt_tokens"], r["avg_output_tokens"],
+                     r6(r["measured_ttft_ms"]), r6(r["measured_tpot_ms"])]
+                    for r in c["records"]],
+    } for c in cells]
+
+
+def estimate_table(specs, price_of):
+    table = {}
+    for model, prompt, output in specs:
+        key = f"{model}|{prompt}|{output}"
+        table[key] = {s: estimate_ladder(model, prompt, output, s, price_of[s]) for s in FLEET}
+    return table
+
+
+def spec_from_args(args):
+    if args.explain and args.explain != "custom":
+        w = dict(next(x for x in WORKLOADS if x["id"] == args.explain))
+    else:
+        w = {"id": "custom", "model": None, "prompt": None, "output": None,
+             "max_batch": 32, "ttft_ms": None, "tpot_ms": None}
+    for k in ("model", "prompt", "output", "max_batch", "ttft_ms", "tpot_ms"):
+        v = getattr(args, k)
+        if v is not None:
+            w[k] = v
+    missing = [k for k, v in w.items() if v is None]
+    if missing:
+        sys.exit("--explain custom needs " + ", ".join(f"--{k.replace('_', '-')}" for k in missing))
+    return w
+
+
+def explain(w, cell_name):
     """Print the arithmetic behind one measured row, record by record."""
-    w = next(x for x in WORKLOADS if x["id"] == wid)
-    cell = next(c for c in load_cells() if c["cell"] == cell_name)
-    price = FLEET[cell["silicon"]].base_price_hr
-    print(f"# {wid}: {w['prompt']} prompt tokens, {w['output']} output tokens, "
+    cells = load_cells()
+    cell = next((c for c in cells if c["cell"] == cell_name), None)
+    if cell is None:
+        sys.exit(f"no cell {cell_name}; see data/measured/manifest.json")
+    price = prices(price_history(git("rev-parse", "HEAD")), load_quotes())[cell["silicon"]]
+    at = snap(w, cells)
+    print(f"# {w['id']}: {w['model']}, {w['prompt']} prompt tokens, {w['output']} output tokens, "
           f"batch up to {w['max_batch']} per device")
     print(f"# deadlines: first token {w['ttft_ms']} ms, {w['tpot_ms']} ms per token")
-    print(f"# {cell['file']}  price ${price:.2f}/hr  (berth fleet reference rate)")
+    if at is None:
+        print("# no measured setting within a factor of 2 of this workload; nothing to rank")
+        return
+    if (at["prompt"], at["output"]) != (w["prompt"], w["output"]):
+        print(f"# read at the nearest measured setting: {at['prompt']} prompt tokens, "
+              f"{at['output']} output tokens")
+    src = (f"{price['provider']} quote, {price['date']}" if price["basis"] == "quote"
+           else f"berth list price, not a quote, set {price['date']}")
+    print(f"# {cell['file']}  price ${price['usd_per_hr']:.2f}/hr  ({src})")
     for b in BATCHES:
-        recs = setting_records(cell, w, b) if b <= w["max_batch"] else []
+        recs = setting_records(cell, at, b) if b <= w["max_batch"] else []
         for r in recs:
             print(f"L{r['_line']:<3} batch {b:>2}  ttft {r['measured_ttft_ms']:9.1f} ms  "
                   f"tpot {r['measured_tpot_ms']:7.2f} ms  "
-                  f"${cost_per_m(price, 1, b, r['measured_tpot_ms']):.4f}/M tokens")
-    row = measured_row(cell, w, "")
-    print(f"# chosen batch {row['batch']}, slower record: ${row['cost']:.4f} per "
-          f"million served tokens" if row["feasible"] else f"# {row['reason']}")
+                  f"${cost_per_m(price['usd_per_hr'], 1, b, r['measured_tpot_ms']):.4f}/M tokens")
+    row = measured_row(cell, w, at, price["usd_per_hr"])
+    if row is None:
+        print("# no records for this cell at this setting")
+    elif row["feasible"]:
+        print(f"# chosen batch {row['batch']}, slower record: ${row['cost']:.4f} per million served tokens")
+    elif row["why"] == "quality":
+        print(f"# not ranked: {cell['precision']} weights, below the {QUALITY_FLOOR} quality floor")
+    else:
+        print(f"# not ranked: misses the deadline even at batch {row['batch']}")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--out", type=Path, default=ROOT / "arena/src/data/arena.json")
-    ap.add_argument("--explain", metavar="WORKLOAD")
+    ap.add_argument("--explain", metavar="WORKLOAD",
+                    help="print the arithmetic for one cell: a preset id, or custom")
     ap.add_argument("--cell")
+    ap.add_argument("--model")
+    ap.add_argument("--prompt", type=int)
+    ap.add_argument("--output", type=int)
+    ap.add_argument("--max-batch", type=int)
+    ap.add_argument("--ttft", dest="ttft_ms", type=float)
+    ap.add_argument("--tpot", dest="tpot_ms", type=float)
     args = ap.parse_args()
     if args.explain:
-        explain(args.explain, args.cell)
+        explain(spec_from_args(args), args.cell)
         return
     commit = pinned_commit()
     blob = f"{REPO_URL}/blob/{commit}"
     cells = load_cells()
-    workloads = [build_workload(w, cells, blob) for w in WORKLOADS]
+    price = prices(price_history(commit), load_quotes())
+    price_of = {s: p["usd_per_hr"] for s, p in price.items()}
+    quotes = sum(p["basis"] == "quote" for p in price.values())
     data = {
         "meta": {
             "commit": commit, "commit_short": commit[:7], "repo_url": REPO_URL,
             "tree_url": f"{REPO_URL}/tree/{commit}/data/measured",
             "consolidated": "2026-11-08",
             "built": dt.date.today().isoformat(),
-            "quality_floor": QUALITY_FLOOR,
-            "price_basis": "berth fleet reference on-demand rate, one device",
+            "quality_floor": QUALITY_FLOOR, "batches": BATCHES,
+            "snap_factor": SNAP_FACTOR,
+            "form": {"models": list(MODELS), "prompts": FORM_PROMPTS, "outputs": FORM_OUTPUTS},
+            "price_basis": f"{quotes} dated quote{'' if quotes == 1 else 's'}, "
+                           f"berth list price for the rest; one device",
             "supplier": "Rented by Reckon Research. No hardware vendor supplied, "
                         "paid for or reviewed it.",
             "counts": {"records": sum(len(c["records"]) for c in cells),
@@ -408,12 +546,29 @@ def main():
                        "models_measured": len({c["model"] for c in cells}),
                        "runs": len(cells)},
         },
-        "workloads": workloads,
-        "chips": chips(cells, workloads, blob, price_history(commit)),
+        "presets": [{"id": w["id"], "title": w["title"], "question": w["question"],
+                     "blurb": w["blurb"], "model": w["model"], "prompt_tokens": w["prompt"],
+                     "output_tokens": w["output"], "max_batch": w["max_batch"],
+                     "ttft_ms": w["ttft_ms"], "tpot_ms": w["tpot_ms"]} for w in WORKLOADS],
+        "cells": cells_out(cells, blob),
+        "chips": chips(cells, blob, price),
+        "estimates": estimate_table({(w["model"], w["prompt"], w["output"]) for w in WORKLOADS},
+                                    price_of),
     }
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(data, separators=(",", ":")) + "\n")
-    print(f"wrote {args.out}", file=sys.stderr)
+    grid = estimate_table([(m, p, o) for m in MODELS for p in FORM_PROMPTS for o in FORM_OUTPUTS],
+                          price_of)
+    fixture = []
+    for w in WORKLOADS:
+        fixture.append(board(w, cells, price_of))
+        for ttft, tpot in FIXTURE_DEADLINES:
+            fixture.append(board({**w, "ttft_ms": ttft, "tpot_ms": tpot}, cells, price_of))
+    for w in FIXTURE_CUSTOM:
+        fixture.append(board(w, cells, price_of))
+    for path, doc in ((OUT_DATA, data), (OUT_GRID, grid), (OUT_FIXTURE, fixture)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(doc, separators=(",", ":")) + "\n")
+        shown = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+        print(f"wrote {shown} ({path.stat().st_size // 1024} KB)", file=sys.stderr)
 
 
 if __name__ == "__main__":

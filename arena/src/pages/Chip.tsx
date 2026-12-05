@@ -1,7 +1,7 @@
 import { Frontier } from "../components/Frontier";
 import { Price } from "../components/Bits";
 import { Fig, Prov } from "../components/Prov";
-import { chips, meta, workloads } from "../lib/data";
+import { chips, meta, presetBoard, presets } from "../lib/data";
 import { identityText, int, list, longDate, usd, usd4 } from "../lib/format";
 import { href } from "../lib/route";
 import type { Row, Workload } from "../lib/types";
@@ -20,7 +20,7 @@ function standing(w: Workload, silicon: string): Standing {
   if (ranked) return { w, row: ranked, where: "ranked" };
   const out = w.unranked.find((r) => r.silicon === silicon && r.precision === meta.quality_floor);
   if (out) return { w, row: out, where: "unranked" };
-  const est = w.estimates.find((r) => r.silicon === silicon);
+  const est = w.estimates?.find((r) => r.silicon === silicon);
   if (est) return { w, row: est, where: "estimate" };
   return { w, where: "none" };
 }
@@ -72,7 +72,7 @@ function DotRow({ s, silicon }: { s: Standing; silicon: string }) {
 export function ChipPage({ silicon }: { silicon: string }) {
   const chip = chips[silicon];
   if (!chip) return <p className="wrap empty">No chip called “{silicon}”.</p>;
-  const stand = workloads.map((w) => standing(w, silicon));
+  const stand = presets.map((p) => standing(presetBoard(p.id), silicon));
   const ranked = stand.filter((s) => s.where === "ranked").sort((a, b) => a.row!.rank! - b.row!.rank! || a.row!.cost! - b.row!.cost!);
   const best = ranked[0];
   const records = chip.runs.reduce((n, r) => n + r.records, 0);
@@ -89,7 +89,7 @@ export function ChipPage({ silicon }: { silicon: string }) {
   return (
     <main className="wrap chip">
       <nav className="crumbs" aria-label="Breadcrumb">
-        <a href={href.home()}>Leaderboard</a> <span aria-hidden="true">/</span> <span>Chips</span>
+        <a href={href.home()}>Leaderboard</a> <span aria-hidden="true">/</span> <a href={href.chips}>Chips</a>
       </nav>
       <p className="eyebrow">{chip.vendor} · {chip.kind}</p>
       <h1 className="chip__name">{chip.name}</h1>
@@ -110,7 +110,7 @@ export function ChipPage({ silicon }: { silicon: string }) {
             Hardware disclosure: {meta.supplier} Silicon {list(ids.map(identityText))}.
           </>
         ) : (
-          <>Hardware disclosure: no hardware for this chip has been rented or contributed. Its hourly price is berth's reference rate.</>
+          <>Hardware disclosure: no hardware for this chip has been rented or contributed.</>
         )}
       </p>
 
@@ -175,7 +175,7 @@ export function ChipPage({ silicon }: { silicon: string }) {
               <tbody>
                 {chip.runs.map((r) => (
                   <tr key={r.cell}>
-                    <td className="mono">{r.cell}</td>
+                    <td className="mono"><a href={href.records(`?chip=${silicon}&model=${r.model}`)}>{r.cell}</a></td>
                     <td className="mono">{r.model}</td>
                     <td>{r.precision}{r.precision_note ? ", assumed (recorded before precision was logged)" : ""}</td>
                     <td>{r.identity === "captured" ? "read from the device" : "reported by the operator"}</td>
@@ -190,7 +190,7 @@ export function ChipPage({ silicon }: { silicon: string }) {
             </table>
           </div>
         ) : (
-          <p className="empty"><span className="state state--none">Not yet measured</span> No record exists for {silicon}.</p>
+          <p className="empty"><span className="state state--none">Not yet measured</span> No record exists for the {chip.name}.</p>
         )}
       </section>
     </main>

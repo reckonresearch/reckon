@@ -1,4 +1,8 @@
+import config from "../../arena.config.json";
 import { href } from "../lib/route";
+
+/** Set by hand in arena/arena.config.json. Anything but a whole number stops the build's tests. */
+export const privateEvaluations: number = config.private_evaluations_in_progress;
 
 // The two disclosure lists. Each states its rule and its entries. There are no
 // entries to show, and the page says so rather than leaving the list out.
@@ -17,7 +21,7 @@ const PAGES = {
     title: "Paying evaluation customers",
     lede: "Organizations that pay Reckon Research to evaluate hardware.",
     rule: [
-      "Any organization that pays Reckon Research for a hardware evaluation is listed on this page while the engagement runs.",
+      "The number of private evaluations in progress is published here. A customer is named once its hardware is public.",
       "Private evaluation results never appear in this console.",
       "A payment never changes a chip's rank, visibility or labels. Chips are ranked by cost per served token alone.",
     ],
@@ -41,6 +45,12 @@ export function Disclosure({ kind }: { kind: keyof typeof PAGES }) {
           ))}
         </ol>
       </section>
+      {kind === "customers" && (
+        <section className="panel">
+          <h2>Private evaluations in progress</h2>
+          <p className="count num">{privateEvaluations}</p>
+        </section>
+      )}
       <section className="panel">
         <h2>Entries</h2>
         <p className="empty">No entries.</p>

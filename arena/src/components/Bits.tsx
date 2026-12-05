@@ -14,15 +14,24 @@ export function ChipName({ silicon, label, link = true }: { silicon: string; lab
   );
 }
 
-/** An hourly price with the date it was set and the line it was set on. */
+/** Where an hourly price came from, in words: a dated quote or the list price. */
+export function priceSourceText(silicon: string, short = false): string {
+  const p = chips[silicon].price;
+  if (p.basis === "quote")
+    return short ? `${p.provider}, ${longDate(p.date)}` : `${p.provider} quote${p.tier ? `, ${p.tier}` : ""}, ${longDate(p.date)}`;
+  return short ? "list price, not a quote" : `list price, not a quote, set ${longDate(p.date)}`;
+}
+
+/** An hourly price with its source and date, and availability when quoted. */
 export function Price({ silicon, short }: { silicon: string; short?: boolean }) {
-  const c = chips[silicon];
+  const p = chips[silicon].price;
   return (
     <span className="price">
-      <span className="num">{perHour(c.price_hr)}</span>{" "}
-      <a className="price__src" href={c.price_url} target="_blank" rel="noreferrer">
-        {short ? `list, ${longDate(c.price_set)}` : `berth list price, set ${longDate(c.price_set)}`}
+      <span className="num">{perHour(p.usd_per_hr)}</span>{" "}
+      <a className="price__src" href={p.url} target="_blank" rel="noreferrer">
+        {priceSourceText(silicon, short)}
       </a>
+      {p.availability && <span className="price__avail">{p.availability}</span>}
     </span>
   );
 }

@@ -1,6 +1,111 @@
-// The shape of src/data/arena.json, written by tools/gen_arena_data.py.
+// The shape of src/data/arena.json, written by tools/gen_arena_data.py, and
+// of the boards the page computes from it.
 
 export type Provenance = "measured" | "estimate";
+
+/** line, batch, prompt tokens, output tokens, first token ms, ms per token */
+export type RawRecord = [number, number, number, number, number, number];
+
+export interface Cell {
+  cell: string;
+  silicon: string;
+  model: string;
+  precision: string;
+  precision_note: string | null;
+  identity: "captured" | "self_reported";
+  file: string;
+  url: string;
+  records: RawRecord[];
+}
+
+/** One estimate step: batch, devices, first token ms, ms per token, tokens/s, cost. */
+export type EstimateStep = [number, number, number, number, number, number] | null;
+/** "model|prompt|output" -> silicon -> one step per batch size. */
+export type EstimateTable = Record<string, Record<string, EstimateStep[]>>;
+
+export interface PriceSource {
+  usd_per_hr: number;
+  basis: "quote" | "list";
+  url: string;
+  date: string;
+  provider?: string;
+  tier?: string | null;
+  availability?: string | null;
+  listed_as?: string | null;
+}
+
+export interface ChipRun {
+  cell: string;
+  model: string;
+  precision: string;
+  precision_note: string | null;
+  identity: "captured" | "self_reported";
+  records: number;
+  url: string;
+  batches: number[];
+  prompt_tokens: number[];
+  output_tokens: number[];
+}
+
+export interface Chip {
+  silicon: string;
+  name: string;
+  vendor: string;
+  kind: string;
+  memory_gb: number;
+  price: PriceSource;
+  measured: boolean;
+  runs: ChipRun[];
+}
+
+export interface Preset {
+  id: string;
+  title: string;
+  question: string;
+  blurb: string;
+  model: string;
+  prompt_tokens: number;
+  output_tokens: number;
+  max_batch: number;
+  ttft_ms: number;
+  tpot_ms: number;
+}
+
+export interface Meta {
+  commit: string;
+  commit_short: string;
+  repo_url: string;
+  tree_url: string;
+  consolidated: string;
+  built: string;
+  quality_floor: string;
+  batches: number[];
+  snap_factor: number;
+  form: { models: string[]; prompts: number[]; outputs: number[] };
+  price_basis: string;
+  supplier: string;
+  counts: { records: number; chips_measured: number; chips_known: number; models_measured: number; runs: number };
+}
+
+export interface ArenaData {
+  meta: Meta;
+  presets: Preset[];
+  cells: Cell[];
+  chips: Record<string, Chip>;
+  estimates: EstimateTable;
+}
+
+/** What a visitor asks: a model, two lengths, a batch limit and two deadlines. */
+export interface Spec {
+  /** A preset id, or "custom". */
+  id: string;
+  model: string;
+  prompt_tokens: number;
+  output_tokens: number;
+  max_batch: number;
+  ttft_ms: number;
+  tpot_ms: number;
+}
 
 export interface RecordRef {
   line: number;
@@ -28,6 +133,7 @@ export interface Row {
   price_hr: number;
   devices?: number;
   feasible: boolean;
+  why?: "deadline" | "quality" | "no-fit" | null;
   reason: string | null;
   batch?: number;
   cost?: number;
@@ -56,73 +162,25 @@ export interface Picks {
   overall_batch: number;
 }
 
-export interface Workload {
-  id: string;
+/** The measured setting a board is read at. */
+export interface At {
+  prompt: number;
+  output: number;
+}
+
+/** One workload's board: the spec plus every row, computed on the page. */
+export interface Workload extends Spec {
   title: string;
   question: string;
   blurb: string;
-  model: string | null;
-  prompt_tokens: number;
-  output_tokens: number;
-  max_batch: number;
-  ttft_ms: number | null;
-  tpot_ms: number | null;
-  unsupported?: string;
+  /** The preset this spec came from, if any, with its declared deadlines. */
+  preset: Preset | null;
+  at: At | null;
   ranked: Row[];
   unranked: Row[];
-  estimates: Row[];
+  /** null while berth's estimates for a custom spec are still loading. */
+  estimates: Row[] | null;
   not_run: string[];
-  picks?: Picks | null;
-  runs?: number;
-}
-
-export interface ChipRun {
-  cell: string;
-  model: string;
-  precision: string;
-  precision_note: string | null;
-  identity: "captured" | "self_reported";
-  records: number;
-  url: string;
-  batches: number[];
-  prompt_tokens: number[];
-  output_tokens: number[];
-}
-
-export interface Chip {
-  silicon: string;
-  name: string;
-  price_set: string;
-  price_url: string;
-  vendor: string;
-  kind: string;
-  memory_gb: number;
-  price_hr: number;
-  measured: boolean;
-  runs: ChipRun[];
-}
-
-export interface Meta {
-  commit: string;
-  commit_short: string;
-  repo_url: string;
-  tree_url: string;
-  consolidated: string;
-  built: string;
-  quality_floor: string;
-  price_basis: string;
-  supplier: string;
-  counts: {
-    records: number;
-    chips_measured: number;
-    chips_known: number;
-    models_measured: number;
-    runs: number;
-  };
-}
-
-export interface ArenaData {
-  meta: Meta;
-  workloads: Workload[];
-  chips: Record<string, Chip>;
+  picks: Picks | null;
+  runs: number;
 }

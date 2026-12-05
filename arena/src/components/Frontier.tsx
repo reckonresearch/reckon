@@ -1,3 +1,4 @@
+import { chips } from "../lib/data";
 import { msShort, usd } from "../lib/format";
 import type { Workload } from "../lib/types";
 
@@ -30,9 +31,33 @@ export function Frontier({ w, silicon }: { w: Workload; silicon: string }) {
     .filter((p) => p.meets)
     .sort((a, b) => a.ttft - b.ttft)
     .filter((p) => (p.cost < best ? ((best = p.cost), true) : false));
+  // Batch labels go to whichever side of their point is clear of every other
+  // point and label, so no label sits on a gray dot.
+  const placed: { x0: number; x1: number; y0: number; y1: number }[] = [];
+  const dots = pts.map((p) => ({ cx: x(p.ttft), cy: y(p.cost) }));
+  const mine = pts
+    .filter((p) => p.chip === silicon)
+    .map((p) => {
+      const cx = x(p.ttft), cy = y(p.cost);
+      const w = 8 + String(p.batch).length * 7, h = 11;
+      const spots = [
+        { lx: cx + 7, ly: cy - 6, anchor: "start" as const, x0: cx + 6, x1: cx + 6 + w, y0: cy - 16, y1: cy - 16 + h },
+        { lx: cx + 7, ly: cy + 14, anchor: "start" as const, x0: cx + 6, x1: cx + 6 + w, y0: cy + 4, y1: cy + 4 + h },
+        { lx: cx - 7, ly: cy - 6, anchor: "end" as const, x0: cx - 6 - w, x1: cx - 6, y0: cy - 16, y1: cy - 16 + h },
+        { lx: cx - 7, ly: cy + 14, anchor: "end" as const, x0: cx - 6 - w, x1: cx - 6, y0: cy + 4, y1: cy + 4 + h },
+      ];
+      const clash = (s: (typeof spots)[number]) =>
+        dots.filter((d) => d.cx >= s.x0 - 4 && d.cx <= s.x1 + 4 && d.cy >= s.y0 - 4 && d.cy <= s.y1 + 4).length +
+        placed.filter((q) => q.x0 < s.x1 && q.x1 > s.x0 && q.y0 < s.y1 && q.y1 > s.y0).length * 2 +
+        (s.x0 < L || s.x1 > W - R || s.y0 < T || s.y1 > H - B ? 3 : 0);
+      const best = spots.reduce((a, b) => (clash(b) < clash(a) ? b : a));
+      placed.push(best);
+      return { ...p, ...best };
+    });
+  const name = chips[silicon]?.name ?? silicon;
   return (
     <figure className="frontier">
-      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Cost against first-token time for ${w.title}, ${silicon} highlighted`}>
+      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Cost against first-token time for ${w.title}, ${name} highlighted`}>
         <rect x={L} y={T} width={Math.max(0, x(dl) - L)} height={H - T - B} className="frontier__zone" />
         {yTicks.map((c) => (
           <g key={c}>
@@ -51,17 +76,17 @@ export function Frontier({ w, silicon }: { w: Workload; silicon: string }) {
         {pts.filter((p) => p.chip !== silicon).map((p) => (
           <circle key={`${p.chip}-${p.batch}`} cx={x(p.ttft)} cy={y(p.cost)} r="3" className="frontier__pt" />
         ))}
-        {pts.filter((p) => p.chip === silicon).map((p) => (
+        {mine.map((p) => (
           <g key={`me-${p.batch}`}>
             <circle cx={x(p.ttft)} cy={y(p.cost)} r="4.5" className={`frontier__me${p.meets ? "" : " frontier__me--late"}`} />
-            <text x={x(p.ttft) + 7} y={y(p.cost) - 6} className="frontier__label">b{p.batch}</text>
+            <text x={p.lx} y={p.ly} textAnchor={p.anchor} className="frontier__label">b{p.batch}</text>
           </g>
         ))}
         <text x={W - R} y={H - 4} textAnchor="end" className="frontier__axis">time to first token, log scale</text>
         <text x={L} y={H - 4} className="frontier__stamp">Reckon Research · Chip Arena</text>
       </svg>
       <figcaption>
-        Each point is one batch size, from the slower of its two records. {silicon} in ink, labeled by batch; other chips
+        Each point is one batch size, from the slower of its two records. {name} in ink, labeled by batch; other chips
         in gray. Dashed: the cheapest point at each speed among those that meet both deadlines.
       </figcaption>
     </figure>
