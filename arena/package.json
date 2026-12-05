@@ -5,10 +5,12 @@
   "type": "module",
   "description": "The Chip Arena console: cost per served token, by workload, from measured records.",
   "scripts": {
+    "start": "npm ci --no-audit --no-fund && npm run dev",
     "data": "python3 ../tools/gen_arena_data.py",
     "dev": "npm run data && vite",
     "build": "npm run data && tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "vitest run"
   },
   "dependencies": {
     "react": "19.1.10",
@@ -19,6 +21,7 @@
     "@types/react-dom": "19.1.11",
     "@vitejs/plugin-react": "5.2.0",
     "typescript": "5.9.3",
-    "vite": "7.3.8"
+    "vite": "7.3.8",
+    "vitest": "3.2.4"
   }
 }
