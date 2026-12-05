@@ -8,12 +8,16 @@ import { useEffect, useState } from "react";
 export type Route =
   | { page: "home"; workload?: string }
   | { page: "result"; workload: string }
-  | { page: "chip"; silicon: string };
+  | { page: "chip"; silicon: string }
+  | { page: "contributors" }
+  | { page: "customers" };
 
 export function parse(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
   if (parts[0] === "result" && parts[1]) return { page: "result", workload: parts[1] };
   if (parts[0] === "chip" && parts[1]) return { page: "chip", silicon: parts[1] };
+  if (parts[0] === "contributors") return { page: "contributors" };
+  if (parts[0] === "customers") return { page: "customers" };
   if (parts[0] === "w" && parts[1]) return { page: "home", workload: parts[1] };
   return { page: "home" };
 }
@@ -22,6 +26,8 @@ export const href = {
   home: (workload?: string) => (workload ? `#/w/${workload}` : "#/"),
   result: (workload: string) => `#/result/${workload}`,
   chip: (silicon: string) => `#/chip/${silicon}`,
+  contributors: "#/contributors",
+  customers: "#/customers",
 };
 
 export function useRoute(): Route {

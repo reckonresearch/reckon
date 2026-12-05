@@ -1,7 +1,8 @@
 import { Frontier } from "../components/Frontier";
+import { Price } from "../components/Bits";
 import { Fig, Prov } from "../components/Prov";
 import { chips, meta, workloads } from "../lib/data";
-import { identityText, int, list, perHour, usd, usd4 } from "../lib/format";
+import { identityText, int, list, longDate, usd, usd4 } from "../lib/format";
 import { href } from "../lib/route";
 import type { Row, Workload } from "../lib/types";
 
@@ -27,20 +28,32 @@ function standing(w: Workload, silicon: string): Standing {
 function DotRow({ s, silicon }: { s: Standing; silicon: string }) {
   const { w, row } = s;
   const all = w.ranked.map((r) => r.cost!);
-  const max = Math.max(...all, row?.cost ?? 0) * 1.05;
+  const costs = [...all, ...(s.where === "unranked" && row?.cost != null ? [row.cost] : [])];
+  const lo = Math.min(...costs);
+  const hi = Math.max(...costs);
+  // Ends sit 3 percent in from each side, so the end dots are not clipped.
+  const pos = (c: number) => `${3 + (hi > lo ? (c - lo) / (hi - lo) : 0.5) * 94}%`;
   return (
     <li className="dots__row">
       <div className="dots__name">
         <a href={href.home(w.id)}>{w.title}</a>
         <span className="dots__sub">{w.ranked.length ? `${w.ranked.length} measured chips meet the deadline` : "No measured chip ranked"}</span>
       </div>
+      <div className="dots__scale">
       <div className="dots__track" aria-hidden="true">
         {w.ranked.map((r) => (
-          <span key={r.label} className={`dots__dot${r.silicon === silicon ? " dots__dot--me" : ""}`} style={{ left: `${(r.cost! / max) * 100}%` }} />
+          <span key={r.label} className={`dots__dot${r.silicon === silicon ? " dots__dot--me" : ""}`} style={{ left: pos(r.cost!) }} />
         ))}
         {s.where === "unranked" && row?.cost != null && (
-          <span className="dots__dot dots__dot--me dots__dot--late" style={{ left: `${(row.cost / max) * 100}%` }} />
+          <span className="dots__dot dots__dot--me dots__dot--late" style={{ left: pos(row.cost) }} />
         )}
+      </div>
+      {costs.length > 0 && (
+        <div className="dots__ends num">
+          <span>{usd(lo)}</span>
+          <span>{usd(hi)} per million served tokens</span>
+        </div>
+      )}
       </div>
       <div className="dots__rank">
         {s.where === "ranked" && (
@@ -65,7 +78,7 @@ export function ChipPage({ silicon }: { silicon: string }) {
   const records = chip.runs.reduce((n, r) => n + r.records, 0);
   const ids = [...new Set(chip.runs.map((r) => r.identity))];
 
-  let sentence = `${silicon} is ${article(chip.vendor)} ${chip.vendor} ${chip.kind}.`;
+  let sentence = `The ${chip.name} is ${article(chip.kind)} ${chip.kind} from ${chip.vendor}.`;
   if (!chip.measured) sentence += " It has not been measured yet, so it is not ranked for any workload.";
   else if (best && best.row!.rank === 1)
     sentence += ` It is the cheapest of ${best.w.ranked.length} chips for ${best.w.title.toLowerCase()} at ${usd(best.row!.cost!)} per million served tokens.`;
@@ -79,15 +92,16 @@ export function ChipPage({ silicon }: { silicon: string }) {
         <a href={href.home()}>Leaderboard</a> <span aria-hidden="true">/</span> <span>Chips</span>
       </nav>
       <p className="eyebrow">{chip.vendor} · {chip.kind}</p>
-      <h1 className="chip__name">{silicon}</h1>
+      <h1 className="chip__name">{chip.name}</h1>
+      <p className="chip__slug mono">{silicon}</p>
       <p className="chip__sentence">{sentence}</p>
 
       <dl className="strip-facts">
         <div><dt>Maker</dt><dd>{chip.vendor}</dd></div>
         <div><dt>Memory</dt><dd className="num">{chip.memory_gb} GB</dd></div>
-        <div><dt>Hourly price</dt><dd className="num">{perHour(chip.price_hr)}</dd></div>
+        <div><dt>Hourly price</dt><dd><Price silicon={silicon} short /></dd></div>
         <div><dt>Records</dt><dd className="num">{chip.measured ? int(records) : "none"}</dd></div>
-        <div><dt>Last measured</dt><dd>{chip.measured ? `by ${meta.consolidated}` : "not yet measured"}</dd></div>
+        <div><dt>Last measured</dt><dd>{chip.measured ? `On or before ${longDate(meta.consolidated)}` : "Not yet measured"}</dd></div>
         <div><dt>Hardware from</dt><dd>{chip.measured ? "Rented by Reckon Research" : "n/a"}</dd></div>
       </dl>
       <p className="disclosure">
@@ -104,12 +118,13 @@ export function ChipPage({ silicon }: { silicon: string }) {
         <section className="hero hero--chip" aria-label="Best result">
           <p className="hero__fig num"><Fig href={slowerUrl(best.row!)}>{usd(best.row!.cost!)}</Fig></p>
           <div className="hero__side">
-            <p className="hero__unit">per million served tokens, {best.w.title.toLowerCase()}, batch {best.row!.batch}</p>
+            <p className="hero__unit">per million served tokens, {best.w.title.toLowerCase()}, batch {best.row!.batch} per device</p>
             <p className="hero__spread">
-              <Prov kind="measured" href={slowerUrl(best.row!)} /> Two records: {usd4(best.row!.cost_low!)} and {usd4(best.row!.cost!)}.
-              Rank #{best.row!.rank_range![0]}
-              {best.row!.rank_range![1] !== best.row!.rank_range![0] ? ` to #${best.row!.rank_range![1]}` : ""} of {best.w.ranked.length} across
-              that spread.
+              <Prov kind="measured" href={slowerUrl(best.row!)} /> Two records from one run: {usd4(best.row!.cost_low!)} and{" "}
+              {usd4(best.row!.cost!)}. The figure uses the slower.{" "}
+              {best.row!.rank_range![1] === best.row!.rank_range![0]
+                ? `Rank #${best.row!.rank_range![0]} of ${best.w.ranked.length} with either record.`
+                : `Rank #${best.row!.rank_range![0]} to #${best.row!.rank_range![1]} of ${best.w.ranked.length}, depending on the record.`}
             </p>
           </div>
         </section>

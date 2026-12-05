@@ -5,6 +5,7 @@ import { WorkloadForm } from "./components/WorkloadForm";
 import { workloadById, workloads } from "./lib/data";
 import { useRoute } from "./lib/route";
 import { ChipPage } from "./pages/Chip";
+import { Disclosure } from "./pages/Disclosure";
 import { Result } from "./pages/Result";
 
 function Home({ id }: { id?: string }) {
@@ -28,6 +29,7 @@ export function App() {
       {route.page === "home" && <Home id={route.workload} />}
       {route.page === "result" && <Result id={route.workload} />}
       {route.page === "chip" && <ChipPage silicon={route.silicon} />}
+      {(route.page === "contributors" || route.page === "customers") && <Disclosure kind={route.page} />}
       <Footer />
     </>
   );

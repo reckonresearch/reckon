@@ -239,14 +239,14 @@ a.fig:hover { color: var(--accent); border-bottom-color: var(--accent); }
 .legend__late { text-decoration: underline dotted; }
 .bars { list-style: none; padding: 0; margin: 0; }
 .bars__row { padding: 12px 0 10px; border-bottom: 1px solid var(--rule); }
-.bars__head { display: grid; grid-template-columns: 1.5em 110px minmax(0, 1fr) 64px auto; align-items: center; gap: 12px; }
+.bars__head { display: grid; grid-template-columns: 1.5em 200px minmax(0, 1fr) 64px auto; align-items: center; gap: 12px; }
 .bars__rank { color: var(--ink-2); font-size: 13px; }
 .bars__chip { color: var(--ink); font-weight: 500; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bars__track { position: relative; height: 14px; }
 .bars__fill { position: absolute; inset: 0 auto 0 0; background: var(--accent); }
 .bars__range { position: absolute; top: -3px; bottom: -3px; border-left: 1px solid var(--ink); border-right: 1px solid var(--ink); }
 .bars__val { text-align: right; font-size: 15px; }
-.bars__row .strip { margin-left: calc(1.5em + 110px + 24px); margin-right: calc(64px + 90px); }
+.bars__row .strip { margin-left: calc(1.5em + 200px + 24px); margin-right: calc(64px + 90px); }
 .out { margin-top: 24px; font-size: 14px; }
 .out h3 { font-size: 14px; margin-bottom: 6px; }
 .out ul { margin: 0; padding-left: 18px; color: var(--ink-2); }
@@ -370,3 +370,49 @@ a.fig:hover { color: var(--accent); border-bottom-color: var(--accent); }
   .dots__big { font-size: 20px; }
   .section-head { flex-wrap: wrap; }
 }
+
+/* Revision: names, prices, preview, picks, disclosure pages */
+.chipname { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 0 6px; }
+.chipname a { color: inherit; }
+.chipname__slug { font-family: var(--mono); font-size: 11px; font-weight: 400; color: var(--muted); }
+.lb-chip .chipname a { color: var(--ink); font-weight: 500; text-decoration: none; white-space: nowrap; }
+.lb-chip .chipname a:hover { color: var(--accent); text-decoration: underline; }
+.price { white-space: nowrap; }
+.lb-chip { white-space: nowrap; }
+.lb-chip .chipname { flex-wrap: nowrap; }
+.price__src { font-family: var(--sans); font-size: 11.5px; color: var(--muted); white-space: normal; }
+.answer__price { font-size: 13px; color: var(--ink-2); margin-top: -4px; }
+.answer__chip { font-size: 20px; }
+.answer__chip .chipname a { text-decoration: none; }
+.chip__name { font-family: var(--sans); font-weight: 600; letter-spacing: -0.035em; font-size: clamp(36px, 5vw, 60px); margin: 4px 0 2px; }
+.chip__slug { font-size: 13px; color: var(--muted); margin-bottom: 14px; }
+.preview { margin-bottom: 18px !important; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; margin: 18px 0 0; font-size: 13px; color: var(--ink-2); }
+.preview__tag {
+  font-family: var(--mono); font-size: 11px; letter-spacing: 0.04em; text-transform: uppercase;
+  padding: 2px 7px; border: 1px solid var(--ink); border-radius: 2px; color: var(--ink); white-space: nowrap;
+}
+.picks--one { grid-template-columns: 1fr; }
+.picks--one .pick__text { max-width: 60ch; }
+.picks { margin-bottom: 12px; }
+.pick-note { margin: 0 0 36px; font-size: 14px; color: var(--ink); }
+.pick-note--muted { font-size: 12.5px; color: var(--muted); }
+.dots__scale { min-width: 0; }
+.dots__ends { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--muted); margin-top: 8px; }
+.disclosure-page__title { font-size: clamp(30px, 4vw, 44px); letter-spacing: -0.03em; }
+.disclosure-page__lede { margin: 10px 0 32px; font-size: 18px; color: var(--ink-2); max-width: 60ch; }
+.disclosure-page__rule { margin: 0; padding-left: 20px; display: grid; gap: 8px; max-width: 70ch; }
+.disclosure-page .panel { max-width: 760px; }
+
+@media (max-width: 720px) {
+  .top__inner { height: auto; padding-top: 10px; padding-bottom: 8px; flex-direction: column; align-items: flex-start; gap: 6px; }
+  .top__nav { width: 100%; justify-content: space-between; gap: 8px; }
+  .top__nav a:nth-child(n + 3) { display: inline; }
+  .dots__scale { grid-column: 1 / -1; grid-row: 2; }
+  .lb-chip .chipname a { white-space: normal; }
+}
+@media (max-width: 720px) {
+  .lb-chip { white-space: normal; }
+  .lb-chip .chipname { flex-wrap: wrap; }
+}
+
+@media (max-width: 720px) { .bars__head { grid-template-columns: 1.2em minmax(0, 110px) minmax(0, 1fr) 52px; } .bars__chip .chipname__slug { display: none; } }

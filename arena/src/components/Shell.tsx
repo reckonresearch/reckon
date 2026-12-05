@@ -28,8 +28,8 @@ export function Footer() {
         <nav aria-label="Trust">
           <a href="#/method">Method</a>
           <a href="#/method/changes">Method change log</a>
-          <a href="#/contributors">Hardware contributors</a>
-          <a href="#/customers">Paying evaluation customers</a>
+          <a href={href.contributors}>Hardware contributors</a>
+          <a href={href.customers}>Paying evaluation customers</a>
         </nav>
         <p className="foot__note">
           Every figure comes from <a href={meta.tree_url}>data/measured at {meta.commit_short}</a> and berth's fleet

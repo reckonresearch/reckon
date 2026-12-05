@@ -18,6 +18,14 @@ export const identityText = (id?: string) =>
   id === "captured" ? "identity read from the device" : "identity reported by the operator";
 export const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/** "2026-11-08" -> "Nov 8, 2026", without time-zone surprises. */
+export const longDate = (iso: string) => {
+  const [y, m, d] = iso.split("-").map(Number);
+  return `${MONTHS[m - 1]} ${d}, ${y}`;
+};
+export const measuredOn = (iso: string) => `Measured on or before ${longDate(iso)}`;
+
 /** Joins with commas and "and". */
 export function list(items: string[]): string {
   if (items.length <= 1) return items.join("");

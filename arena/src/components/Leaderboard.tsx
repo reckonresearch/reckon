@@ -1,6 +1,7 @@
 import { Fragment, useState } from "react";
 import { chips, deadlineText, finding, meta, notRunText, workloads } from "../lib/data";
-import { identityText, int, ms, msShort, times, tps, usd } from "../lib/format";
+import { identityText, int, longDate, measuredOn, ms, msShort, times, tps, usd } from "../lib/format";
+import { ChipName, PreviewLabel } from "./Bits";
 import { href } from "../lib/route";
 import type { Row, Workload } from "../lib/types";
 import { Fig, Prov } from "./Prov";
@@ -25,19 +26,19 @@ function CostCell({ r, max }: { r: Row; max: number }) {
 
 function RowView({ r, max, open, onToggle }: { r: Row; max: number; open: boolean; onToggle: () => void }) {
   const measured = r.provenance === "measured";
-  const date = measured ? `by ${meta.consolidated}` : "not yet measured";
+  const date = measured ? `on or before ${longDate(meta.consolidated)}` : "not yet measured";
   return (
     <Fragment>
       <tr className={`lb-row${r.feasible ? "" : " lb-row--out"}${measured ? "" : " lb-row--est"}`}>
         <td className="num lb-rank">{r.rank ?? ""}</td>
         <td className="lb-chip">
-          <a href={href.chip(r.silicon)}>{r.label}</a>
+          <ChipName silicon={r.silicon} label={r.label} />
           {measured && r.identity === "self_reported" && (
             <span className="id-mark" title={identityText(r.identity)}>
               ○<span className="sr-only"> {identityText(r.identity)}</span>
             </span>
           )}
-          {r.batch != null && <span className="lb-sub">batch {r.batch}</span>}
+          {r.batch != null && <span className="lb-sub">batch {r.batch} per device</span>}
         </td>
         <td className="lb-vendor col-wide">{r.vendor}</td>
         <CostCell r={r} max={max} />
@@ -166,7 +167,7 @@ function Table({ w }: { w: Workload }) {
 export function Leaderboard({ current }: { current: Workload }) {
   const w = current;
   const facts = [
-    `Measured by ${meta.consolidated}`,
+    measuredOn(meta.consolidated),
     w.runs ? `${int(w.runs)} records` : null,
     `${new Set([...w.ranked, ...w.unranked].map((r) => r.silicon)).size} chips measured of ${Object.keys(chips).length}`,
   ].filter(Boolean);
@@ -194,13 +195,15 @@ export function Leaderboard({ current }: { current: Workload }) {
         {w.model ? (
           <>
             <span className="mono">{w.model}</span>, {w.prompt_tokens.toLocaleString("en-US")} prompt tokens, {w.output_tokens} output
-            tokens, up to {w.users} users at once. {deadlineText(w)} Quality floor: {meta.quality_floor} weights.
+            tokens per request. {deadlineText(w)} Each chip runs at the batch size per device, measured from 1 to{" "}
+            {w.max_batch}, that is cheapest while meeting both deadlines. Quality floor: {meta.quality_floor} weights.
           </>
         ) : (
           <>Embedding requests of {w.prompt_tokens} tokens. No output tokens, so no per-token deadline.</>
         )}
       </p>
 
+      <PreviewLabel w={w} />
       <p className="finding">{finding(w)}</p>
       {w.picks && <Picks w={w} />}
       {!w.unsupported && <Table w={w} key={w.id} />}

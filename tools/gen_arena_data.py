@@ -20,7 +20,7 @@ Definitions, stated once so the page can quote them:
   record's time per output token. This is berth's own cost formula with a
   measured time in place of a predicted one.
 - Each chip runs at the batch size, no larger than the workload's number of
-  concurrent users, that is cheapest while meeting both deadlines.
+  declared maximum per device, that is cheapest while meeting both deadlines.
 - Measured and estimated rows are never ranked together. A measured first-token
   time includes waiting behind the other requests in the batch; berth's
   estimate is one request's service time. They are different quantities.
@@ -29,6 +29,7 @@ Definitions, stated once so the page can quote them:
 import argparse
 import datetime as dt
 import json
+import re
 import math
 import subprocess
 import sys
@@ -53,6 +54,14 @@ VENDOR = {
     "mi300x": "AMD", "cpu-spr": "Intel", "tpu-v6e": "Google",
     "tpu-v5e": "Google", "trn1": "AWS", "trn2": "AWS",
 }
+NAME = {
+    "h100-sxm": "NVIDIA H100 SXM", "h100-pcie": "NVIDIA H100 PCIe",
+    "h200-sxm": "NVIDIA H200 SXM", "b200": "NVIDIA B200",
+    "a100-80g": "NVIDIA A100 80GB", "l40s": "NVIDIA L40S",
+    "mi300x": "AMD Instinct MI300X", "cpu-spr": "Intel Xeon Sapphire Rapids",
+    "tpu-v6e": "Google TPU v6e", "tpu-v5e": "Google TPU v5e",
+    "trn1": "AWS Trainium", "trn2": "AWS Trainium2",
+}
 KIND = {"gpu": "GPU", "cpu": "CPU", "tpu": "TPU", "neuron": "accelerator",
         "asic": "accelerator", "fpga": "FPGA"}
 
@@ -62,31 +71,23 @@ WORKLOADS = [
     {"id": "voice-agent", "title": "Voice agent",
      "question": "Which chip is cheapest for a voice agent?",
      "blurb": "Short turns that must start speaking fast.",
-     "model": "llama3-8b", "prompt": 512, "output": 128, "users": 32,
+     "model": "llama3-8b", "prompt": 512, "output": 128, "max_batch": 32,
      "ttft_ms": 300, "tpot_ms": 50},
     {"id": "code-completion", "title": "Code completion",
      "question": "Which chip is cheapest for code completion?",
      "blurb": "Medium context, short answers, tight first token.",
-     "model": "llama3-8b", "prompt": 2048, "output": 128, "users": 32,
+     "model": "llama3-8b", "prompt": 2048, "output": 128, "max_batch": 32,
      "ttft_ms": 500, "tpot_ms": 25},
     {"id": "long-context-rag", "title": "Long-context RAG",
      "question": "Which chip is cheapest for long-context retrieval?",
      "blurb": "Long retrieved context, longer answers.",
-     "model": "llama3-8b", "prompt": 7680, "output": 256, "users": 16,
+     "model": "llama3-8b", "prompt": 7680, "output": 256, "max_batch": 16,
      "ttft_ms": 2000, "tpot_ms": 50},
     {"id": "agentic-long-context", "title": "Agentic long context",
      "question": "Which chip is cheapest for an agent with a long context?",
      "blurb": "Very long context carried across agent steps.",
-     "model": "llama3-8b", "prompt": 32768, "output": 512, "users": 8,
+     "model": "llama3-8b", "prompt": 32768, "output": 512, "max_batch": 8,
      "ttft_ms": 8000, "tpot_ms": 40},
-    {"id": "batch-embedding", "title": "Batch embedding",
-     "question": "Which chip is cheapest for batch embedding?",
-     "blurb": "Offline embedding of documents. No output tokens.",
-     "model": None, "prompt": 512, "output": 0, "users": 64,
-     "ttft_ms": None, "tpot_ms": None,
-     "unsupported": "No chip has been measured on an embedding workload, and "
-                    "berth models text generation only, so it gives no "
-                    "estimate here either."},
 ]
 
 
@@ -106,6 +107,34 @@ def pinned_commit():
                       cwd=ROOT).returncode != 0:
         sys.exit("data/measured differs from origin/main; links would not match")
     return commit
+
+
+def price_history(commit):
+    """For each chip: the date its hourly price last changed, and its line.
+
+    Walks every commit that touched berth/silicon.py up to the pinned commit
+    and notes when each chip's base_price_hr value differs from the commit
+    before. The date is that commit's author date.
+    """
+    pat = re.compile(r'SiliconProfile\("([a-z0-9-]+)".*?base_price_hr=([0-9.]+)', re.S)
+    revs = git("log", "--reverse", "--format=%H %as", commit, "--", "berth/silicon.py").splitlines()
+    seen, out = {}, {}
+    for rev in revs:
+        sha, day = rev.split()
+        src = git("show", f"{sha}:berth/silicon.py")
+        for m in pat.finditer(src.split("FLEET", 1)[-1]):
+            name, price = m.group(1), float(m.group(2))
+            if seen.get(name) != price:
+                seen[name] = price
+                out[name] = day
+    final = git("show", f"{commit}:berth/silicon.py").splitlines()
+    result = {}
+    for name, day in out.items():
+        line = next((i for i, l in enumerate(final, 1) if f'SiliconProfile("{name}"' in l), None)
+        if line:
+            result[name] = {"price_set": day,
+                            "price_url": f"{REPO_URL}/blob/{commit}/berth/silicon.py#L{line}"}
+    return result
 
 
 def bucket(p):
@@ -154,7 +183,7 @@ def measured_row(cell, w, blob):
     price = FLEET[cell["silicon"]].base_price_hr
     tried = []
     for b in BATCHES:
-        if b > w["users"]:
+        if b > w["max_batch"]:
             continue
         recs = setting_records(cell, w, b)
         if not recs:
@@ -203,8 +232,8 @@ def measured_row(cell, w, blob):
     cheapest_any = min(tried, key=lambda t: t["cost"])
     return {
         "silicon": cell["silicon"], "cell": cell["cell"],
-        "label": cell["silicon"] + ("" if cell["precision"] == QUALITY_FLOOR
-                                    else f" {cell['precision']}"),
+        "label": NAME[cell["silicon"]] + ("" if cell["precision"] == QUALITY_FLOOR
+                                          else f", {cell['precision']}"),
         "vendor": VENDOR[cell["silicon"]], "provenance": "measured",
         "precision": cell["precision"], "identity": cell["identity"],
         "price_hr": price, "devices": 1, "feasible": feasible, "reason": reason,
@@ -229,7 +258,7 @@ def estimate_row(silicon, w):
     model = MODELS[w["model"]]
     best = None
     for b in BATCHES:
-        if b > w["users"]:
+        if b > w["max_batch"]:
             continue
         sig = profile(WorkloadSpec(model=model, avg_prompt_tokens=w["prompt"],
                                    avg_output_tokens=w["output"], target_batch=b))
@@ -241,14 +270,14 @@ def estimate_row(silicon, w):
         if best is None or (cand["meets"], -e.cost_per_mtok) > (best["meets"], -best["e"].cost_per_mtok):
             best = cand
     if best is None:
-        return {"silicon": silicon, "label": silicon, "vendor": VENDOR[silicon],
+        return {"silicon": silicon, "label": NAME[silicon], "vendor": VENDOR[silicon],
                 "provenance": "estimate", "feasible": False,
                 "reason": "berth finds no layout of eight devices or fewer that "
                           "holds this model and context.",
                 "price_hr": hw.base_price_hr}
     e, b = best["e"], best["batch"]
     return {
-        "silicon": silicon, "label": silicon, "vendor": VENDOR[silicon],
+        "silicon": silicon, "label": NAME[silicon], "vendor": VENDOR[silicon],
         "provenance": "estimate", "price_hr": hw.base_price_hr,
         "devices": e.n_devices, "batch": b,
         "feasible": best["meets"],
@@ -308,12 +337,13 @@ def picks(ranked, measured):
             "overall_batch": overall["unconstrained"]["batch"]}
 
 
-def chips(cells, workloads, blob):
+def chips(cells, workloads, blob, prices):
     out = {}
     for name, hw in FLEET.items():
         mine = [c for c in cells if c["silicon"] == name]
         out[name] = {
-            "silicon": name, "vendor": VENDOR[name], "kind": KIND[hw.silicon_class],
+            "silicon": name, "name": NAME[name], "vendor": VENDOR[name],
+            "kind": KIND[hw.silicon_class], **prices[name],
             "memory_gb": hw.mem_gb, "price_hr": hw.base_price_hr,
             "measured": bool(mine),
             "runs": [{
@@ -335,11 +365,11 @@ def explain(wid, cell_name):
     cell = next(c for c in load_cells() if c["cell"] == cell_name)
     price = FLEET[cell["silicon"]].base_price_hr
     print(f"# {wid}: {w['prompt']} prompt tokens, {w['output']} output tokens, "
-          f"up to {w['users']} users")
+          f"batch up to {w['max_batch']} per device")
     print(f"# deadlines: first token {w['ttft_ms']} ms, {w['tpot_ms']} ms per token")
     print(f"# {cell['file']}  price ${price:.2f}/hr  (berth fleet reference rate)")
     for b in BATCHES:
-        recs = setting_records(cell, w, b) if b <= w["users"] else []
+        recs = setting_records(cell, w, b) if b <= w["max_batch"] else []
         for r in recs:
             print(f"L{r['_line']:<3} batch {b:>2}  ttft {r['measured_ttft_ms']:9.1f} ms  "
                   f"tpot {r['measured_tpot_ms']:7.2f} ms  "
@@ -379,7 +409,7 @@ def main():
                        "runs": len(cells)},
         },
         "workloads": workloads,
-        "chips": chips(cells, workloads, blob),
+        "chips": chips(cells, workloads, blob, price_history(commit)),
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(data, separators=(",", ":")) + "\n")

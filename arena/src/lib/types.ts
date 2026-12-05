@@ -64,7 +64,7 @@ export interface Workload {
   model: string | null;
   prompt_tokens: number;
   output_tokens: number;
-  users: number;
+  max_batch: number;
   ttft_ms: number | null;
   tpot_ms: number | null;
   unsupported?: string;
@@ -91,6 +91,9 @@ export interface ChipRun {
 
 export interface Chip {
   silicon: string;
+  name: string;
+  price_set: string;
+  price_url: string;
   vendor: string;
   kind: string;
   memory_gb: number;

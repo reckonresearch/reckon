@@ -43,5 +43,5 @@ export function deadlineText(w: Workload): string {
 }
 
 export function notRunText(w: Workload): string {
-  return list(w.not_run);
+  return list(w.not_run.map((s) => chips[s]?.name ?? s));
 }

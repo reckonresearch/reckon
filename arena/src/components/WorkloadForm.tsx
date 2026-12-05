@@ -41,7 +41,7 @@ export function WorkloadForm({ current }: { current: Workload }) {
         <Field label="Model" value={w.model ?? ""} />
         <Field label="Prompt tokens" value={w.prompt_tokens} />
         <Field label="Output tokens" value={w.output_tokens} />
-        <Field label="Concurrent users" value={w.users} />
+        <Field label="Batch per device, up to" value={w.max_batch} />
         <Field label="First token within" value={w.ttft_ms ?? ""} unit="ms" />
         <Field label="Each token within" value={w.tpot_ms ?? ""} unit="ms" />
         <div className="form__actions">
@@ -57,9 +57,9 @@ export function WorkloadForm({ current }: { current: Workload }) {
       {/* Phone: the same declaration as one sentence with blanks. */}
       <form className="form__sentence" onSubmit={(e) => e.preventDefault()}>
         <p>
-          Serve <Blank label="Model" value={w.model ?? ""} wide /> to <Blank label="Concurrent users" value={w.users} unit="users" />, first token
-          within <Blank label="First token within" value={w.ttft_ms ?? ""} unit="ms" />, at{" "}
-          <Blank label="Speed per user" value={speed} unit="tokens/s" /> per user.
+          Serve <Blank label="Model" value={w.model ?? ""} wide /> at up to <Blank label="Batch per device" value={w.max_batch} /> requests
+          per device, first token within <Blank label="First token within" value={w.ttft_ms ?? ""} unit="ms" />, at{" "}
+          <Blank label="Speed per request" value={speed} unit="tokens/s" /> each.
         </p>
         <p className="form__sentence-note">
           {w.prompt_tokens.toLocaleString("en-US")} prompt tokens and {w.output_tokens} output tokens per request.
