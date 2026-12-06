@@ -31,7 +31,7 @@ export interface PriceSource {
   provider?: string;
   tier?: string | null;
   availability?: string | null;
-  listed_as?: string | null;
+  note?: string | null;
 }
 
 export interface ChipRun {

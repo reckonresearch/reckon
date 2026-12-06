@@ -164,7 +164,8 @@ def price_history(commit):
     final = git("show", f"{commit}:berth/silicon.py").splitlines()
     result = {}
     for name, day in out.items():
-        line = next((i for i, l in enumerate(final, 1) if f'SiliconProfile("{name}"' in l), None)
+        line = next((i for i, text in enumerate(final, 1)
+                     if f'SiliconProfile("{name}"' in text), None)
         if line:
             result[name] = {"date": day,
                             "url": f"{REPO_URL}/blob/{commit}/berth/silicon.py#L{line}"}
@@ -208,7 +209,7 @@ def prices(history, quotes):
             out[name] = {"usd_per_hr": q["usd_per_hr"], "basis": "quote",
                          "provider": q["provider"], "tier": q.get("tier"),
                          "availability": q.get("availability"),
-                         "listed_as": q.get("listed_as"), "url": q["url"],
+                         "note": q.get("note"), "url": q["url"],
                          "date": q["date_quoted"]}
         else:
             out[name] = {"usd_per_hr": hw.base_price_hr, "basis": "list",
@@ -499,7 +500,8 @@ def explain(w, cell_name):
     if row is None:
         print("# no records for this cell at this setting")
     elif row["feasible"]:
-        print(f"# chosen batch {row['batch']}, slower record: ${row['cost']:.4f} per million served tokens")
+        print(f"# chosen batch {row['batch']}, slower record: "
+              f"${row['cost']:.4f} per million served tokens")
     elif row["why"] == "quality":
         print(f"# not ranked: {cell['precision']} weights, below the {QUALITY_FLOOR} quality floor")
     else:
@@ -532,7 +534,8 @@ def main():
             "commit": commit, "commit_short": commit[:7], "repo_url": REPO_URL,
             "tree_url": f"{REPO_URL}/tree/{commit}/data/measured",
             "consolidated": "2026-11-08",
-            "built": dt.date.today().isoformat(),
+            # The pinned commit's date, so the file is the same whenever it is rebuilt.
+            "built": git("show", "-s", "--format=%as", commit),
             "quality_floor": QUALITY_FLOOR, "batches": BATCHES,
             "snap_factor": SNAP_FACTOR,
             "form": {"models": list(MODELS), "prompts": FORM_PROMPTS, "outputs": FORM_OUTPUTS},

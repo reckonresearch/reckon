@@ -67,8 +67,10 @@ export function Method() {
         <h2>3. The records</h2>
         <p>
           The corpus holds {int(meta.counts.records)} records from {meta.counts.runs} runs on {meta.counts.chips_measured} chips,
-          consolidated on {longDate(meta.consolidated)}. Each run serves the model at batch sizes 1, 4, 8, 16 and 32 per device,
-          at three prompt lengths and two output lengths, and records each setting twice. A record holds the measured time to
+          consolidated on {longDate(meta.consolidated)}. Every figure comes from two records per setting, from one run per chip.
+          A run serves one model at one precision, at batch sizes 1, 4, 8, 16 and 32 per device, three prompt lengths and two
+          output lengths. A chip measured on two models, or at two precisions, has a run for each, and a board uses only the run
+          for its model. A record holds the measured time to
           first token and time per output token. Where a chip's identity was read from the device, the record says so; where the
           operator reported it, the record says that, and the board carries a preview label.
         </p>

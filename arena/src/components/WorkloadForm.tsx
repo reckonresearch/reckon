@@ -181,19 +181,25 @@ export function WorkloadForm({ current, full = false }: { current: Spec; full?: 
               </li>
             ))}
           </ul>
-          <ul className="diffs" aria-label="What is different here">
-            <li>
-              <strong>No hardware needed.</strong> Describe the workload; the answer comes from records.
-            </li>
-            <li>
-              <strong>One answer per workload.</strong> One sentence and one number, before any chart.
-            </li>
-            <li>
-              <strong>Ranked only when measured.</strong> A chip with no record shows as not yet measured.
-            </li>
-          </ul>
         </>
       )}
     </section>
+  );
+}
+
+/** What is different here, said once, under the board. */
+export function Diffs() {
+  return (
+    <ul className="diffs" aria-label="What is different here">
+      <li>
+        <strong>No hardware needed.</strong> Describe the workload; the answer comes from records.
+      </li>
+      <li>
+        <strong>One answer per workload.</strong> One sentence and one number, before any chart.
+      </li>
+      <li>
+        <strong>Ranked only when measured.</strong> A chip with no record shows as not yet measured.
+      </li>
+    </ul>
   );
 }

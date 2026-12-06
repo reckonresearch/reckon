@@ -1,7 +1,7 @@
 // The share image and the record download. Both are built from a board alone,
 // so what a visitor shares is exactly what the page showed.
 
-import { finding, meta } from "./data";
+import { finding, meta, sentenceIsPreview } from "./data";
 import { int, usd } from "./format";
 import type { Workload } from "./types";
 
@@ -31,6 +31,11 @@ export function shareSvg(w: Workload, url: string): string {
   out.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`);
   out.push(`<rect width="${W}" height="${H}" fill="${bg}"/>`);
   out.push(`<text x="${X}" y="72" font-family="${mono}" font-size="18" letter-spacing="2" fill="${muted}">CHIP ARENA · ${esc(w.title.toUpperCase())}</text>`);
+  if (sentenceIsPreview(w)) {
+    // The label is about chip identity, so it travels with any image that names an operator-reported chip.
+    out.push(`<rect x="${W - X - 330}" y="50" width="330" height="32" fill="none" stroke="${ink}" stroke-width="1.5"/>`);
+    out.push(`<text x="${W - X - 165}" y="72" text-anchor="middle" font-family="${mono}" font-size="16" letter-spacing="1" fill="${ink}">PREVIEW: RESULTS MAY CHANGE</text>`);
+  }
   const sentence = wrap(finding(w), 58).slice(0, 3);
   sentence.forEach((l, i) =>
     out.push(`<text x="${X}" y="${122 + i * 40}" font-family="${sans}" font-size="32" font-weight="600" fill="${ink}">${esc(l)}</text>`),

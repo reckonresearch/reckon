@@ -1,20 +1,10 @@
 {
   "about": "Hourly price quotes for the Chip Arena. One entry per chip at most. A chip with no entry is priced at berth's list price in berth/silicon.py and labeled 'list price, not a quote'. Read by tools/gen_arena_data.py.",
   "quotes": [
-    {"silicon": "mi300x", "provider": "Runpod", "tier": "Pods, on demand", "usd_per_hr": 2.39,
-     "availability": "out of capacity", "url": "https://console.runpod.io/",
-     "date_quoted": "2026-12-05", "read_by": "Sidney", "listed_as": null},
-    {"silicon": "h100-pcie", "provider": "Runpod", "tier": "Pods, on demand", "usd_per_hr": 2.89,
-     "availability": "out of capacity", "url": "https://console.runpod.io/",
-     "date_quoted": "2026-12-05", "read_by": "Sidney", "listed_as": null},
-    {"silicon": "a100-80g", "provider": "Runpod", "tier": "Pods, on demand", "usd_per_hr": 2.19,
-     "availability": "available", "url": "https://console.runpod.io/",
-     "date_quoted": "2026-12-05", "read_by": "Sidney", "listed_as": "A100 SXM, 80GB VRAM"},
-    {"silicon": "h100-sxm", "provider": "Runpod", "tier": "Pods, on demand", "usd_per_hr": 4.39,
-     "availability": "available", "url": "https://console.runpod.io/",
-     "date_quoted": "2026-12-05", "read_by": "Sidney", "listed_as": null},
-    {"silicon": "l40s", "provider": "Runpod", "tier": "Pods, on demand", "usd_per_hr": 1.09,
-     "availability": "available", "url": "https://console.runpod.io/",
-     "date_quoted": "2026-12-05", "read_by": "Sidney", "listed_as": null}
+    {"silicon": "mi300x", "provider": "Runpod", "tier": "Pods, on demand", "usd_per_hr": 2.39, "availability": "out of capacity", "url": "https://www.runpod.io/pricing", "date_quoted": "2026-12-05", "read_by": "Reckon Research", "note": null},
+    {"silicon": "h100-pcie", "provider": "Runpod", "tier": "Pods, on demand", "usd_per_hr": 2.89, "availability": "out of capacity", "url": "https://www.runpod.io/pricing", "date_quoted": "2026-12-05", "read_by": "Reckon Research", "note": null},
+    {"silicon": "a100-80g", "provider": "Runpod", "tier": "Pods, on demand", "usd_per_hr": 2.19, "availability": "available", "url": "https://www.runpod.io/pricing", "date_quoted": "2026-12-05", "read_by": "Reckon Research", "note": "quoted as A100 SXM; the measured unit's variant was not recorded."},
+    {"silicon": "h100-sxm", "provider": "Runpod", "tier": "Pods, on demand", "usd_per_hr": 4.39, "availability": "available", "url": "https://www.runpod.io/pricing", "date_quoted": "2026-12-05", "read_by": "Reckon Research", "note": null},
+    {"silicon": "l40s", "provider": "Runpod", "tier": "Pods, on demand", "usd_per_hr": 1.09, "availability": "available", "url": "https://www.runpod.io/pricing", "date_quoted": "2026-12-05", "read_by": "Reckon Research", "note": null}
   ]
 }

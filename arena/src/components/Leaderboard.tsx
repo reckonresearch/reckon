@@ -1,5 +1,5 @@
 import { Fragment, useState } from "react";
-import { chips, deadlineText, finding, loadGrid, meta, notRunText, presets, priceMix, specQuery } from "../lib/data";
+import { availabilityText, chips, deadlineText, finding, loadGrid, meta, notRunText, presets, priceMix, specQuery } from "../lib/data";
 import { atPresetDeadlines, isExact } from "../lib/engine";
 import { identityText, int, measuredOn, ms, msShort, times, tps, usd } from "../lib/format";
 import { Deadlines } from "./Deadlines";
@@ -108,8 +108,10 @@ function Table({ w }: { w: Workload }) {
     loadGrid().catch(() => undefined);
     setMeasuredOnly(false);
   };
+  const avail = availabilityText(w);
   return (
     <div className="lb">
+      {avail && <p className="avail-line">{avail}</p>}
       <div className="lb__bar">
         <label className="switch">
           <input type="checkbox" checked={measuredOnly} onChange={(e) => (e.target.checked ? setMeasuredOnly(true) : showEstimates())} />

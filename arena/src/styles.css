@@ -530,3 +530,31 @@ a.fig:hover { color: var(--accent); border-bottom-color: var(--accent); }
   background-position: calc(100% - 9px) 55%, calc(100% - 4px) 55%; background-size: 5px 5px; background-repeat: no-repeat;
 }
 .raw td a.prov { color: var(--paper); }
+.price__note { display: block; font-size: 11.5px; color: var(--muted); white-space: normal; }
+.avail-line { margin: 0 0 6px; font-size: 13px; color: var(--ink-2); }
+.home > .diffs { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--rule); }
+
+/* Home at 1440 by 900: the finding and the hero price above the fold. */
+@media (min-width: 721px) {
+  .home { padding-top: 28px; }
+  .home .form__title { max-width: none; margin-bottom: 14px; }
+  .home .form { padding-bottom: 20px; }
+  .home .starters { margin-top: 10px; }
+  .home .starters a { padding: 8px 14px 6px 0; grid-template-columns: auto minmax(0, 1fr); gap: 8px; align-items: baseline; }
+  .home .starters__blurb { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .home .tabs { margin-bottom: 12px; }
+  .home .board > .eyebrow { display: none; }
+  .home .board__q { margin-top: 0; }
+  .home .finding { margin-top: 16px; }
+  .home .picks { margin-top: 12px; }
+  .home .pick { padding-top: 10px; }
+}
+
+/* Long chip names wrap inside their column rather than widening the table. */
+.lb-chip, .lb-chip .chipname a, .lb-table .lb-chip { white-space: normal; }
+.lb-chip .chipname { flex-wrap: wrap; }
+.lb-table td.lb-chip { min-width: 180px; max-width: 300px; overflow-wrap: anywhere; }
+.bars__chip { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+.answer__chip, .hero__unit, .card__name { overflow-wrap: anywhere; }
+.lb__scroll { position: relative; }
+@media (max-width: 720px) { .lb-table td.lb-chip { min-width: 0; max-width: none; } }

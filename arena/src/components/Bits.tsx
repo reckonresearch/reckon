@@ -32,6 +32,7 @@ export function Price({ silicon, short }: { silicon: string; short?: boolean }) 
         {priceSourceText(silicon, short)}
       </a>
       {p.availability && <span className="price__avail">{p.availability}</span>}
+      {p.note && <span className="price__note">{p.note.charAt(0).toUpperCase() + p.note.slice(1)}</span>}
     </span>
   );
 }

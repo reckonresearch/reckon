@@ -9,7 +9,8 @@ import pytest
 from berth.silicon import FLEET
 
 ROOT = Path(__file__).resolve().parents[1]
-_spec = importlib.util.spec_from_file_location("gen_arena_data", ROOT / "tools" / "gen_arena_data.py")
+_spec = importlib.util.spec_from_file_location(
+    "gen_arena_data", ROOT / "tools" / "gen_arena_data.py")
 gen = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gen)
 
@@ -19,8 +20,10 @@ VOICE = gen.WORKLOADS[0]
 
 
 def quote(**over):
-    q = {"silicon": "l40s", "provider": "Runpod", "tier": "Pods, on demand", "usd_per_hr": 1.09,
-         "availability": "available", "url": "https://console.runpod.io/", "date_quoted": "2026-12-05"}
+    q = {"silicon": "l40s", "provider": "Runpod", "tier": "Pods, on demand",
+         "usd_per_hr": 1.09,
+         "availability": "available", "url": "https://www.runpod.io/pricing",
+         "date_quoted": "2026-12-05"}
     q.update(over)
     return q
 
@@ -106,7 +109,8 @@ def test_the_slower_record_decides():
 
 def test_estimates_are_never_ranked_and_cover_only_unmeasured_chips():
     b = gen.board(VOICE, CELLS, LIST)
-    measured = {r["cell"].split("_")[0] for r in b["ranked"] + b["unranked"] if not r["cell"].endswith("_fp8")}
+    measured = {r["cell"].split("_")[0] for r in b["ranked"] + b["unranked"]
+                if not r["cell"].endswith("_fp8")}
     assert not measured & {e["silicon"] for e in b["estimates"]}
 
 

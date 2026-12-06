@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { Leaderboard } from "./components/Leaderboard";
 import { Footer, Header } from "./components/Shell";
-import { WorkloadForm } from "./components/WorkloadForm";
+import { Diffs, WorkloadForm } from "./components/WorkloadForm";
 import { specFromParams, useBoard } from "./lib/data";
 import { href, useRoute, type Params } from "./lib/route";
 import type { Spec } from "./lib/types";
@@ -31,6 +31,7 @@ function Home({ id, params }: { id?: string; params: Params }) {
     <main className="wrap home">
       <WorkloadForm current={parsed.spec} />
       <Board spec={parsed.spec} ignored={parsed.ignored} />
+      <Diffs />
     </main>
   );
 }

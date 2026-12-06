@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Deadlines } from "../components/Deadlines";
 import { Explainer } from "../components/Explainer";
 import { Ignored, SnapNote } from "../components/Leaderboard";
-import { deadlineText, finding, meta, priceMix, specFromParams, specQuery, useBoard } from "../lib/data";
+import { availabilityText, deadlineText, finding, meta, priceMix, sentenceIsPreview, specFromParams, specQuery, useBoard } from "../lib/data";
 import { capital, identityText, int, ms, times, tps, usd, usd4 } from "../lib/format";
 import { href, type Params } from "../lib/route";
 import { download, downloadPng, recordDocument, shareSvg } from "../lib/share";
@@ -77,6 +77,10 @@ export const shareUrl = (spec: Spec) => {
   return `${page}${href.result(spec.id, specQuery(spec, { d: meta.commit_short }))}`;
 };
 
+/** The text "Copy share link" puts on the clipboard: the link, and the preview label when the sentence needs it. */
+export const shareText = (w: Workload, url: string) =>
+  sentenceIsPreview(w) ? `Preview: results may change. ${url}` : url;
+
 function ResultView({ spec, ignored, pinned }: { spec: Spec; ignored: string[]; pinned?: string }) {
   const w = useBoard(spec);
   const [copied, setCopied] = useState<string | null>(null);
@@ -87,10 +91,10 @@ function ResultView({ spec, ignored, pinned }: { spec: Spec; ignored: string[]; 
   const mix = priceMix(w.ranked.map((r) => r.silicon));
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(url);
-      setCopied("Link copied.");
+      await navigator.clipboard.writeText(shareText(w, url));
+      setCopied(sentenceIsPreview(w) ? "Link copied, with the label Preview: results may change." : "Link copied.");
     } catch {
-      setCopied(url);
+      setCopied(shareText(w, url));
     }
   };
   const name = `chip-arena-${w.id}-${meta.commit_short}`;
@@ -153,6 +157,7 @@ function ResultView({ spec, ignored, pinned }: { spec: Spec; ignored: string[]; 
               late. Tall marks are the batch the chip runs at.
             </p>
           )}
+          {availabilityText(w) && <p className="avail-line">{availabilityText(w)}</p>}
           {w.ranked.length ? <Bars w={w} /> : <p className="empty">{finding(w)}</p>}
           {w.unranked.length > 0 && (
             <div className="out">
@@ -214,7 +219,7 @@ function ResultView({ spec, ignored, pinned }: { spec: Spec; ignored: string[]; 
                 Share image
               </button>
             </div>
-            {copied && <p className="panel__note mono copied" role="status">{copied}</p>}
+            {copied && <p className="panel__note mono copied" role="status">{copied.startsWith("Link copied") ? copied : `Copy this: ${copied}`}</p>}
             <p className="panel__note">
               The link carries the workload, the deadlines and the data commit, <span className="mono">{meta.commit_short}</span>, so
               it opens this same result.

@@ -6,7 +6,7 @@ import raw from "../data/arena.json";
 import { computeBoard, estimateKey, type Context } from "./engine";
 import { list, ratio, usd } from "./format";
 import { query, type Params } from "./route";
-import type { ArenaData, EstimateTable, Spec, Workload } from "./types";
+import type { ArenaData, EstimateTable, Row, Spec, Workload } from "./types";
 
 export const data = raw as unknown as ArenaData;
 export const { meta, presets, chips, cells } = data;
@@ -132,6 +132,31 @@ export const presetBoard = (id: string) => {
   return computeBoard({ ...baseContext, estimates: data.estimates }, { ...p, id: p.id });
 };
 
+/**
+ * When the second chip named in a sentence runs at a different batch than the
+ * cheapest, the batch is part of the answer: it is why the chip costs more.
+ */
+export function batchClause(second: Row, first: Row): string {
+  if (second.batch === first.batch || !second.ladder) return "";
+  const meets = second.ladder.filter((s) => s.meets).map((s) => s.batch);
+  const lowest = Math.min(...second.ladder.map((s) => s.batch));
+  if (meets.length === 1 && meets[0] === lowest) return `, which meets this deadline only at batch ${second.batch}`;
+  if (meets.every((b) => b <= second.batch!)) return `, which meets this deadline only at batch ${second.batch} or lower`;
+  return `, which is cheapest at batch ${second.batch}`;
+}
+
+/** The chips a finding sentence names, cheapest first. */
+export function sentenceRows(w: Workload): Row[] {
+  if (!w.ranked.length) return [];
+  const cheapest = w.ranked[0];
+  if (w.ranked.length === 1) return [cheapest];
+  const fastest = w.ranked.find((r) => r.silicon === w.picks!.fastest)!;
+  return [cheapest, fastest.silicon === cheapest.silicon ? w.ranked[1] : fastest];
+}
+
+/** True when a chip named in the finding has operator-reported identity. */
+export const sentenceIsPreview = (w: Workload) => sentenceRows(w).some((r) => r.identity === "self_reported");
+
 /** The one sentence that opens a leaderboard or a result. Built from the data. */
 export function finding(w: Workload): string {
   if (!w.at) {
@@ -142,17 +167,23 @@ export function finding(w: Workload): string {
   if (!w.ranked.length) {
     return w.unranked.length ? "No measured chip meets this deadline." : "No chip has been measured at this setting yet.";
   }
-  const p = w.picks!;
-  const cheapest = w.ranked[0];
-  const fastest = w.ranked.find((r) => r.silicon === p.fastest)!;
-  if (w.ranked.length === 1) {
+  const [cheapest, second] = sentenceRows(w);
+  if (!second) {
     return `${cheapest.label} is the only measured chip that meets this deadline, at ${usd(cheapest.cost!)} per million served tokens.`;
   }
-  if (cheapest.silicon === fastest.silicon) {
-    const next = w.ranked[1];
-    return `${cheapest.label} is both the cheapest and the fastest chip that meets this deadline. It costs ${ratio(next.cost! / cheapest.cost!)} less than ${next.label}, the next cheapest.`;
+  const clause = batchClause(second, cheapest);
+  if (cheapest.silicon === w.picks!.fastest) {
+    return `${cheapest.label} is both the cheapest and the fastest chip that meets this deadline. It costs ${ratio(second.cost! / cheapest.cost!)} less than ${second.label}, the next cheapest${clause}.`;
   }
-  return `The cheapest chip that meets this deadline, ${cheapest.label}, costs ${ratio(fastest.cost! / cheapest.cost!)} less than the fastest, ${fastest.label}.`;
+  return `The cheapest chip that meets this deadline, ${cheapest.label}, costs ${ratio(second.cost! / cheapest.cost!)} less than the fastest, ${second.label}${clause}.`;
+}
+
+/** "2 of 5 ranked chips are out of capacity at the quoted provider today." */
+export function availabilityText(w: Workload): string | null {
+  const quoted = w.ranked.filter((r) => chips[r.silicon]?.price.availability);
+  if (!quoted.length) return null;
+  const out = w.ranked.filter((r) => chips[r.silicon]?.price.availability === "out of capacity").length;
+  return `${out} of ${w.ranked.length} ranked chips are out of capacity at the quoted provider today.`;
 }
 
 /** "First token within 300 ms, then 50 ms per output token." */
