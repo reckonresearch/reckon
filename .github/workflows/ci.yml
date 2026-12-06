@@ -17,6 +17,29 @@ jobs:
       - run: for d in demo.py demo_calibrate.py demo_queueing.py demo_drift.py tutorials/*.py; do python $d > /dev/null; done
       - run: pipx run pyright --level error berth || true  # advisory until annotations complete
 
+  # The Chip Arena console ranks in the browser. Its tests check it ranks every
+  # fixture board exactly as tools/gen_arena_data.py does, so both sides run.
+  arena:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: arena/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: arena
+      - run: npx tsc --noEmit
+        working-directory: arena
+      - run: npx vitest run
+        working-directory: arena
+      - run: pip install -e . pytest
+      - run: python -m pytest tests/test_gen_arena_data.py -q
+
   # What ships, not just what is in the tree. A packaging break otherwise
   # reaches PyPI before anyone notices, and an entry point that works from a
   # source checkout can still fail from a wheel.
