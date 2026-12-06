@@ -175,11 +175,44 @@ def test_unknown_silicon_has_no_baseline_and_fails_p1(tmp_path):
     assert "T_0" not in res.forms
 
 
-def test_caching_on_excludes_cell(tmp_path):
+def test_caching_on_is_read_and_labeled(tmp_path):
     _write_cell(tmp_path, "T_A", meta={"prefix_caching": True})
     (res,), summary = _run(tmp_path)
-    assert res.p1 and res.excluded
-    assert res.p2 == {}
+    assert res.cell.prefix_caching is True
+    assert res.p1 and res.p2["T_A"]
+    assert summary["cells_read"] == ["synthetic"] and summary["pass"] == "T_A"
+    out = io.StringIO()
+    b16.report([res], summary, "synthetic", out=out)
+    assert "prefix caching: on" in out.getvalue()
+
+
+def test_no_sidecar_prints_not_recorded(tmp_path):
+    _write_cell(tmp_path, "T_A")
+    (res,), summary = _run(tmp_path)
+    out = io.StringIO()
+    b16.report([res], summary, "synthetic", out=out)
+    assert "prefix caching: not recorded" in out.getvalue()
+
+
+def test_cache_inflated_rate_above_peak_fails_p1(tmp_path):
+    # A cache serving the prompt makes batch 1 time nearly flat in p, so the
+    # fitted R lands far above the card's peak. P1 is the guard; nothing else.
+    peak = 989e12 / 16e9                        # h100-sxm bf16, llama3-8b
+    rng = random.Random(3)
+    lines = []
+    for p in PROMPTS:
+        for _ in range(REPS):
+            t = (F_MS + p / (20 * peak) * 1000.0) * (1 + rng.uniform(-NOISE, NOISE))
+            lines.append(json.dumps({
+                "schema": 5, "silicon": "h100-sxm", "model_name": "llama3-8b",
+                "batch": 1, "avg_prompt_tokens": p, "avg_output_tokens": 128,
+                "measured_ttft_ms": t, "measured_tpot_ms": 10.0}))
+    (tmp_path / "cached.jsonl").write_text("\n".join(lines) + "\n")
+    (tmp_path / "cached.jsonl.meta.json").write_text(json.dumps({"prefix_caching": True}))
+    (res,), summary = _run(tmp_path)
+    assert math.isclose(res.peak_tok_s, peak)
+    assert res.fit.rate_tok_s > peak
+    assert not res.p1 and "over peak" in res.p1_reason
     assert summary["cells_read"] == []
 
 
@@ -284,3 +317,54 @@ def test_runs_as_a_script_from_any_directory(tmp_path):
 
 def test_main_empty_directory(tmp_path):
     assert b16.main([str(tmp_path)]) == 2
+
+
+def test_b1_grid_two_files_two_cells(tmp_path):
+    """B1's grid: batch 1, 2, 3, 4, 6, 8, 12, 16, 32; prompts 512, 2048,
+    7680; outputs 128, 256; three repetitions; two files. Each file is one
+    cell, the fit uses batch 1 only, and every batch above 1 is scored."""
+    batches = (1, 2, 3, 4, 6, 8, 12, 16, 32)
+    prompts = (512, 2048, 7680)
+    outputs = (128, 256)
+    reps = 3
+    rng = random.Random(7)
+    for name in ("D1", "D2"):
+        lines = []
+        for b in batches:
+            for p in prompts:
+                for o in outputs:
+                    for _ in range(reps):
+                        t = _truth("T_B", b, p) * (1 + rng.uniform(-NOISE, NOISE))
+                        lines.append(json.dumps({
+                            "schema": 5, "silicon": "h100-sxm",
+                            "model_name": "llama3-8b", "batch": b,
+                            "avg_prompt_tokens": p, "avg_output_tokens": o,
+                            "measured_ttft_ms": t, "measured_tpot_ms": 10.0}))
+        (tmp_path / f"{name}.jsonl").write_text("\n".join(lines) + "\n")
+
+    cells = b16.load_cells(str(tmp_path))
+    assert [c.name for c in cells] == ["D1", "D2"]
+    for c in cells:
+        assert len(c.rows) == len(batches) * len(prompts) * len(outputs) * reps
+
+    # The fit sees batch 1 rows only: corrupting every row above batch 1
+    # leaves F and R unchanged.
+    fit = b16.fit_floor_rate(cells[0].rows)
+    poisoned = [dict(r, measured_ttft_ms=1e9) if r["batch"] > 1 else r
+                for r in cells[0].rows]
+    assert b16.fit_floor_rate(poisoned) == fit
+    assert fit.n_rows == len(prompts) * len(outputs) * reps
+    assert fit.n_prompts == len(prompts)
+
+    results = [b16.analyze_cell(c) for c in cells]
+    summary = b16.summarize(results, "confirmatory")
+    scored = (len(batches) - 1) * len(prompts) * len(outputs)
+    for r in results:
+        assert r.p1
+        configs = b16.configurations(r.cell.rows)
+        assert {k[0] for k in configs} == set(batches) - {1}
+        for form in b16.FORMS:
+            assert r.forms[form].n_configs == scored          # every batch above 1
+            assert r.near_limit[form].n_configs == 0         # 32 < 0.9 x 64
+    assert summary["cells_read"] == ["D1", "D2"] and not summary["p2_not_read"]
+    assert summary["pass"] == "T_B" and summary["T_B"]["P3"]

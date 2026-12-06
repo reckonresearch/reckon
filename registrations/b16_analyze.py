@@ -36,7 +36,7 @@ Usage:
         [--max-num-seqs 64]
 
 With --read confirmatory, P2 is read only when at least two cells pass P1
-and no cell in the directory fails P1 or is excluded; otherwise P2 prints as
+and no cell in the directory fails P1; otherwise P2 prints as
 "not read". P3 is read only when P2 is read.
 
 Exit 0 always on a completed read: a failed hypothesis is a result, not an
@@ -108,7 +108,6 @@ class FormResult:
 class CellResult:
     cell: Cell
     refused: str = ""                    # nonempty: no fit, reason given
-    excluded: str = ""                   # nonempty: fitted, excluded from P2-P4
     fit: Fit | None = None
     peak_tok_s: float | None = None
     p1: bool = False
@@ -381,8 +380,8 @@ def analyze_cell(cell, max_num_seqs=64, baseline=_berth_baseline):
     res.p1 = not reasons
     res.p1_reason = "; ".join(reasons)
 
-    if cell.prefix_caching:
-        res.excluded = "the run's sidecar records prefix caching as on"
+    # Prefix caching does not exclude a cell. Its state is printed beside the
+    # cell; the guard against a cache inflating prefill is P1's R <= peak.
 
     configs = configurations(cell.rows)
     limit = NEAR_LIMIT_FRACTION * max_num_seqs
@@ -403,7 +402,7 @@ def analyze_cell(cell, max_num_seqs=64, baseline=_berth_baseline):
     if res.p1:
         res.residual = residual_shape(fit, main_cfg)
 
-    read_p2_p4 = res.p1 and not res.excluded
+    read_p2_p4 = res.p1
     t1 = res.forms.get("T_1")
     for form in CANDIDATE_FORMS:
         fr = res.forms.get(form)
@@ -425,7 +424,7 @@ def _is_p4_cell(cell):
 
 
 def summarize(results, label="exploratory"):
-    """Session verdicts. A cell is read when it passes P1 and is not excluded.
+    """Session verdicts. A cell is read when it passes P1.
 
     P2 and P3: the form passes on every cell read. Under a confirmatory read
     P2 is read only when at least P2_MIN_CELLS cells are read and every cell
@@ -433,15 +432,14 @@ def summarize(results, label="exploratory"):
     P4: the form's median is within TOL on at least P4_MIN_CELLS bf16
     Llama-3-8B cells read. Returns a dict for tests.
     """
-    read = [r for r in results if r.p1 and not r.excluded]
+    read = [r for r in results if r.p1]
     out = {"cells_read": [r.cell.name for r in read], "p2_not_read": ""}
     if label == "confirmatory":
         if len(read) < P2_MIN_CELLS:
             out["p2_not_read"] = (f"{len(read)} cell(s) pass P1 and are read; "
                                   f"P2 needs {P2_MIN_CELLS}")
         elif len(read) < len(results):
-            out["p2_not_read"] = (f"{len(results) - len(read)} cell(s) fail P1 "
-                                  f"or are excluded")
+            out["p2_not_read"] = f"{len(results) - len(read)} cell(s) fail P1"
     for form in CANDIDATE_FORMS:
         if out["p2_not_read"]:
             p2 = p3 = None
@@ -486,7 +484,7 @@ def report(results, summary, label, out=None):
         c = r.cell
         caching = {True: "on", False: "off", None: "not recorded"}[c.prefix_caching]
         w(f"cell {c.name}  ({c.silicon} / {c.model} / {c.precision}, "
-          f"prefix caching {caching})\n")
+          f"prefix caching: {caching})\n")
         if r.refused:
             w(f"  REFUSED: no fit. {r.refused}.\n\n")
             continue
@@ -497,8 +495,6 @@ def report(results, summary, label, out=None):
           f"median error {_pct(f.median_err)}  P1 {_pf(r.p1)}\n")
         if not r.p1:
             w(f"  P1 fails: {r.p1_reason}. Cell excluded from P2 to P4.\n")
-        if r.excluded:
-            w(f"  EXCLUDED: {r.excluded}.\n")
         w(f"  {'form':<5}{'configs':>8}{'median':>9}{'worst':>9}"
           f"{'P2':>6}{'P3':>6}{'P4':>6}\n")
         for form in FORMS:
