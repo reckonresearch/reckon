@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useState } from "react";
 import raw from "../data/arena.json";
 import { computeBoard, estimateKey, type Context } from "./engine";
-import { list, ratio, usd } from "./format";
+import { list, longDate, ratio, usd } from "./format";
 import { query, type Params } from "./route";
 import type { ArenaData, EstimateTable, Row, Spec, Workload } from "./types";
 
@@ -178,12 +178,15 @@ export function finding(w: Workload): string {
   return `The cheapest chip that meets this deadline, ${cheapest.label}, costs ${ratio(second.cost! / cheapest.cost!)} less than the fastest, ${second.label}${clause}.`;
 }
 
-/** "2 of 5 ranked chips are out of capacity at the quoted provider today." */
+/** "2 of 5 ranked chips are out of capacity at the quoted provider, as quoted on Dec 5, 2026." */
 export function availabilityText(w: Workload): string | null {
   const quoted = w.ranked.filter((r) => chips[r.silicon]?.price.availability);
   if (!quoted.length) return null;
   const out = w.ranked.filter((r) => chips[r.silicon]?.price.availability === "out of capacity").length;
-  return `${out} of ${w.ranked.length} ranked chips are out of capacity at the quoted provider today.`;
+  const dates = [...new Set(quoted.map((r) => chips[r.silicon].price.date))].sort();
+  const when =
+    dates.length === 1 ? `as quoted on ${longDate(dates[0])}` : `as quoted between ${longDate(dates[0])} and ${longDate(dates[dates.length - 1])}`;
+  return `${out} of ${w.ranked.length} ranked chips are out of capacity at the quoted provider, ${when}.`;
 }
 
 /** "First token within 300 ms, then 50 ms per output token." */

@@ -48,18 +48,24 @@ describe("availability", () => {
   it("counts ranked chips out of capacity and never changes the order", () => {
     const w = presetBoard("voice-agent");
     const out = w.ranked.filter((r) => chips[r.silicon].price.availability === "out of capacity").length;
-    expect(availabilityText(w)).toBe(`${out} of ${w.ranked.length} ranked chips are out of capacity at the quoted provider today.`);
+    expect(availabilityText(w)).toBe(`${out} of ${w.ranked.length} ranked chips are out of capacity at the quoted provider, as quoted on Dec 5, 2026.`);
     const costs = w.ranked.map((r) => r.cost!);
     expect(costs).toEqual([...costs].sort((a, b) => a - b));
-    expect(renderToString(<Leaderboard current={w} />)).toContain("out of capacity at the quoted provider today");
+    expect(renderToString(<Leaderboard current={w} />)).toContain("out of capacity at the quoted provider, as quoted on Dec 5, 2026.");
   });
   it("is silent when no ranked chip has a quote", () => expect(availabilityText(presetBoard("agentic-long-context"))).toBeNull());
 });
 
 describe("prices and the build stamp", () => {
-  it("links every quote to Runpod's public pricing page and notes the A100 variant", () => {
-    for (const c of Object.values(chips)) if (c.price.basis === "quote") expect(c.price.url).toBe("https://www.runpod.io/pricing");
-    expect(chips["a100-80g"].price.note).toBe("quoted as A100 SXM; the measured unit's variant was not recorded.");
+  it("links quotes to Runpod's public pricing page, except the MI300X, which is not on it", () => {
+    for (const c of Object.values(chips))
+      if (c.price.basis === "quote" && c.silicon !== "mi300x") expect(c.price.url).toBe("https://www.runpod.io/pricing");
+    expect(chips.mi300x.price.url).toBe("https://console.runpod.io/");
+    expect(chips.mi300x.price.note).toBe("read from the provider's console, which requires a login; not on the public price list.");
   });
+  it("notes both A100 prices and that the measured variant was not recorded", () =>
+    expect(chips["a100-80g"].price.note).toBe(
+      "quoted as A100 SXM at $2.19; the PCIe version is $2.09; the measured unit's variant was not recorded.",
+    ));
   it("stamps the data with a date, not a build time", () => expect(data.meta.built).toMatch(/^\d{4}-\d{2}-\d{2}$/));
 });
