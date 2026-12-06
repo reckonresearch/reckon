@@ -11,22 +11,33 @@ Per cell:
   2. Predict every configuration above batch 1 under
        T_A = F + b * p / R              (batch prefilled together)
        T_B = F + ((b + 1) / 2) * p / R  (prompts prefilled one after another)
-       T_0 = berth.estimate ttft_ms     (the current behavior, prior FLEET)
+       T_1 = F + p / R                  (the same fit, no batch term)
+       T_0 = berth.estimate ttft_ms     (shipped behavior, FLEET priors as
+                                         committed, no cell-specific fitting)
+     T_A, T_B and T_1 share one F and one R per cell. T_0 is printed for
+     reference and enters no pass rule.
   3. Print median and worst absolute percentage error per form, the count of
-     configurations, and pass or fail for P1 to P4.
-  4. Classify the residual over the batch 1 fit as a slope or a step in the
-     batched tokens b * p (registration section 5).
+     configurations, and pass or fail for P1 to P4. P3 compares a form
+     against T_1.
+  4. Label the residual over the batch 1 fit as a slope or a step in the
+     batched tokens b * p (registration section 5). The label enters no pass
+     rule.
 
 Error is taken per configuration (batch, prompt, output) against the median of
 its repetitions, since each record already stores a median across the streams
 of one batch.
 
-Standard library only. berth is imported inside `_berth_baseline` alone; see
-that function for what it supplies.
+Standard library only. berth is imported inside `_berth_baseline` alone, and
+supplies the silicon and model specifications for exactly two things: the
+T_0 reference and the peak prefill rate.
 
 Usage:
     python registrations/b16_analyze.py DATA_DIR [--read exploratory]
         [--max-num-seqs 64]
+
+With --read confirmatory, P2 is read only when at least two cells pass P1
+and no cell in the directory fails P1 or is excluded; otherwise P2 prints as
+"not read". P3 is read only when P2 is read.
 
 Exit 0 always on a completed read: a failed hypothesis is a result, not an
 error. Exit 2 when the directory holds no cell.
@@ -35,6 +46,7 @@ error. Exit 2 when the directory holds no cell.
 import argparse
 import glob
 import json
+import math
 import os
 import statistics
 import sys
@@ -44,20 +56,21 @@ from dataclasses import dataclass, field
 # test holds the two equal so neither moves alone.
 TOL = 0.15                 # P2 and P4 median error ceiling
 WORST_TOL = 2 * TOL        # P2 worst-configuration ceiling
-P1_MEDIAN = 0.05           # P1 batch 1 fit median error ceiling (PROPOSED)
+P1_MEDIAN = 0.05           # P1 batch 1 fit median error ceiling
 P4_MIN_CELLS = 4           # P4: cells of the five bf16 Llama-3-8B cells
+P2_MIN_CELLS = 2           # confirmatory P2: both dense sweeps
 
-# A batch at or above this fraction of the server's sequence limit is "at or
-# near" it and is reported apart from the P2 to P4 figures. Set here, before
-# any data is read, because the registration names the limit but not the band.
+# A batch at or above this fraction of the server's sequence limit is printed
+# separately and enters no pass rule (registration section 5).
 NEAR_LIMIT_FRACTION = 0.9
 
-# Residual shape. A step model wins when its squared error is under this share
-# of the best straight line's. Set before any data is read.
+# Residual label. A step wins when its squared error is under this share of
+# the best straight line's. Descriptive; enters no pass rule (section 5).
 STEP_SSE_RATIO = 0.25
 
-FORMS = ("T_A", "T_B", "T_0")
-FITTED_FORMS = ("T_A", "T_B")
+FORMS = ("T_A", "T_B", "T_1", "T_0")
+CANDIDATE_FORMS = ("T_A", "T_B")         # the forms P2 to P4 judge
+FITTED_FORMS = ("T_A", "T_B", "T_1")     # share the cell's one F and one R
 
 
 class InsufficientPromptLengths(ValueError):
@@ -202,12 +215,14 @@ def fit_floor_rate(rows):
 
 
 def predict(form, fit, batch, prompt):
-    """T_A or T_B in ms for one configuration."""
+    """T_A, T_B or T_1 in ms for one configuration."""
     per_prompt_ms = prompt / fit.rate_tok_s * 1000.0
     if form == "T_A":
         return fit.floor_ms + batch * per_prompt_ms
     if form == "T_B":
         return fit.floor_ms + (batch + 1) / 2.0 * per_prompt_ms
+    if form == "T_1":
+        return fit.floor_ms + per_prompt_ms
     raise ValueError(form)
 
 
@@ -241,13 +256,20 @@ def _berth_baseline(cell):
     the silicon or the model.
 
     t0_fn(batch, prompt, output) returns berth.estimate ttft_ms against the
-    FLEET as committed, uncalibrated: T_0 is what estimate.py returns.
+    FLEET priors as committed, with no cell-specific fitting. T_0 is printed
+    for reference and enters no pass rule.
 
     peak_tok_s is the cell's peak prefill rate for P1: datasheet dense peak at
     the weight dtype over the linear prefill cost, 2 x active params FLOPs per
     token, the same definition bench/audit_traces.py uses. It needs the
     silicon and model specs, which live in berth.
     """
+    # Run as `python registrations/b16_analyze.py`, the script's own folder
+    # leads the path and the checkout root does not; add the root so the
+    # berth in this checkout is the one read.
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if root not in sys.path:
+        sys.path.insert(0, root)
     from berth.estimate import estimate, replica_layout
     from berth.silicon import FLEET
     from berth.workload import MODELS, WorkloadSpec, profile
@@ -350,8 +372,8 @@ def analyze_cell(cell, max_num_seqs=64, baseline=_berth_baseline):
     reasons = []
     if fit.median_err > P1_MEDIAN:
         reasons.append(f"batch 1 median error {fit.median_err:.1%} over {P1_MEDIAN:.0%}")
-    if not (0 < fit.rate_tok_s < float("inf")):
-        reasons.append("fitted rate is not positive and finite")
+    if not (fit.rate_tok_s > 0 and math.isfinite(fit.rate_tok_s)):
+        reasons.append(f"fitted R {fit.rate_tok_s:.0f} tok/s is not positive and finite")
     elif peak is None:
         reasons.append("peak prefill rate unknown: silicon or model not in berth")
     elif fit.rate_tok_s > peak:
@@ -360,8 +382,7 @@ def analyze_cell(cell, max_num_seqs=64, baseline=_berth_baseline):
     res.p1_reason = "; ".join(reasons)
 
     if cell.prefix_caching:
-        res.excluded = ("prefix caching on; prompt uniqueness is not recorded, "
-                        "so the cell is excluded")
+        res.excluded = "the run's sidecar records prefix caching as on"
 
     configs = configurations(cell.rows)
     limit = NEAR_LIMIT_FRACTION * max_num_seqs
@@ -383,13 +404,14 @@ def analyze_cell(cell, max_num_seqs=64, baseline=_berth_baseline):
         res.residual = residual_shape(fit, main_cfg)
 
     read_p2_p4 = res.p1 and not res.excluded
-    t0_med = res.forms["T_0"].median_err if "T_0" in res.forms else None
-    for form in FITTED_FORMS:
+    t1 = res.forms.get("T_1")
+    for form in CANDIDATE_FORMS:
         fr = res.forms.get(form)
         if not read_p2_p4 or fr is None or fr.median_err is None:
             continue
         res.p2[form] = fr.median_err <= TOL and fr.worst_err <= WORST_TOL
-        res.p3[form] = t0_med is not None and fr.median_err < t0_med
+        res.p3[form] = (t1 is not None and t1.median_err is not None
+                        and fr.median_err < t1.median_err)
         res.p4[form] = fr.median_err <= TOL
     return res
 
@@ -402,20 +424,35 @@ def _is_p4_cell(cell):
     return cell.model == "llama3-8b" and cell.precision.startswith("bf16")
 
 
-def summarize(results):
-    """Session verdicts. P2 and P3: the form passes on every cell read (P1
-    passed, not excluded). P4: the form's median is within TOL on at least
-    P4_MIN_CELLS bf16 Llama-3-8B cells read. Returns a dict for tests."""
+def summarize(results, label="exploratory"):
+    """Session verdicts. A cell is read when it passes P1 and is not excluded.
+
+    P2 and P3: the form passes on every cell read. Under a confirmatory read
+    P2 is read only when at least P2_MIN_CELLS cells are read and every cell
+    in the directory is read; otherwise P2 and P3 are None, "not read".
+    P4: the form's median is within TOL on at least P4_MIN_CELLS bf16
+    Llama-3-8B cells read. Returns a dict for tests.
+    """
     read = [r for r in results if r.p1 and not r.excluded]
-    out = {"cells_read": [r.cell.name for r in read]}
-    for form in FITTED_FORMS:
-        p2 = bool(read) and all(r.p2.get(form, False) for r in read)
-        p3 = bool(read) and all(r.p3.get(form, False) for r in read)
+    out = {"cells_read": [r.cell.name for r in read], "p2_not_read": ""}
+    if label == "confirmatory":
+        if len(read) < P2_MIN_CELLS:
+            out["p2_not_read"] = (f"{len(read)} cell(s) pass P1 and are read; "
+                                  f"P2 needs {P2_MIN_CELLS}")
+        elif len(read) < len(results):
+            out["p2_not_read"] = (f"{len(results) - len(read)} cell(s) fail P1 "
+                                  f"or are excluded")
+    for form in CANDIDATE_FORMS:
+        if out["p2_not_read"]:
+            p2 = p3 = None
+        else:
+            p2 = bool(read) and all(r.p2.get(form, False) for r in read)
+            p3 = bool(read) and all(r.p3.get(form, False) for r in read)
         p4_cells = [r for r in read if _is_p4_cell(r.cell)]
         p4_count = sum(1 for r in p4_cells if r.p4.get(form, False))
         out[form] = {"P2": p2, "P3": p3, "P4": p4_count >= P4_MIN_CELLS,
                      "P4_count": p4_count, "P4_of": len(p4_cells)}
-    passing = [f for f in FITTED_FORMS if out[f]["P2"]]
+    passing = [f for f in CANDIDATE_FORMS if out[f]["P2"]]
     out["pass"] = passing[0] if len(passing) == 1 else None
     out["both_pass"] = len(passing) == 2
     return out
@@ -433,13 +470,18 @@ def _pf(v):
     return "-" if v is None else ("PASS" if v else "FAIL")
 
 
+def _nr(v):
+    return "not read" if v is None else _pf(v)
+
+
 def report(results, summary, label, out=None):
     w = (out or sys.stdout).write
     w(f"B16 batched-prefill term. Read: {label}. Every figure below is {label}.\n")
     w(f"Thresholds: P1 batch 1 median <= {P1_MEDIAN:.0%} and R <= peak; "
       f"P2 median <= {TOL:.0%} and worst <= {WORST_TOL:.0%}; "
-      f"P3 median below T_0; P4 median <= {TOL:.0%} on >= {P4_MIN_CELLS} "
-      f"bf16 llama3-8b cells.\n\n")
+      f"P3 median below T_1; P4 median <= {TOL:.0%} on >= {P4_MIN_CELLS} "
+      f"bf16 llama3-8b cells. T_0 is printed for reference and enters no "
+      f"pass rule.\n\n")
     for r in results:
         c = r.cell
         caching = {True: "on", False: "off", None: "not recorded"}[c.prefix_caching]
@@ -466,9 +508,12 @@ def report(results, summary, label, out=None):
                        else "not predicted: silicon or model not in berth")
                 w(f"  {form:<5}  {why}\n")
                 continue
-            p2, p3, p4 = (r.p2.get(form), r.p3.get(form), r.p4.get(form))
+            p2, p3, p4 = (_pf(r.p2.get(form)), _pf(r.p3.get(form)),
+                          _pf(r.p4.get(form)))
+            if summary["p2_not_read"] and form in CANDIDATE_FORMS:
+                p2 = p3 = "n/r"   # P2 is not scored on one cell
             w(f"  {form:<5}{fr.n_configs:>8}{_pct(fr.median_err):>9}"
-              f"{_pct(fr.worst_err):>9}{_pf(p2):>6}{_pf(p3):>6}{_pf(p4):>6}\n")
+              f"{_pct(fr.worst_err):>9}{p2:>6}{p3:>6}{p4:>6}\n")
         near = [(k, v) for k, v in r.near_limit.items() if v.n_configs]
         for form, fr in near:
             w(f"  at or near the sequence limit, {form}: {fr.n_configs} configs, "
@@ -478,11 +523,15 @@ def report(results, summary, label, out=None):
         w("\n")
 
     w(f"Session ({label}), cells read: {len(summary['cells_read'])}\n")
-    for form in FITTED_FORMS:
+    if summary["p2_not_read"]:
+        w(f"  P2 not read: {summary['p2_not_read']}. P3 not read.\n")
+    for form in CANDIDATE_FORMS:
         s = summary[form]
-        w(f"  {form}: P2 {_pf(s['P2'])}  P3 {_pf(s['P3'])}  "
+        w(f"  {form}: P2 {_nr(s['P2'])}  P3 {_nr(s['P3'])}  "
           f"P4 {_pf(s['P4'])} ({s['P4_count']} of {s['P4_of']} bf16 llama3-8b cells)\n")
-    if summary["pass"]:
+    if summary["p2_not_read"]:
+        w("  pass: none named. P2 not read.\n")
+    elif summary["pass"]:
         w(f"  pass: {summary['pass']}\n")
     elif summary["both_pass"]:
         w("  pass: none named. T_A and T_B both pass P2; the data does not "
@@ -506,7 +555,7 @@ def main(argv=None):
         print(f"no *.jsonl cells in {args.data_dir}", file=sys.stderr)
         return 2
     results = [analyze_cell(c, args.max_num_seqs) for c in cells]
-    report(results, summarize(results), args.read)
+    report(results, summarize(results, args.read), args.read)
     return 0
 
 

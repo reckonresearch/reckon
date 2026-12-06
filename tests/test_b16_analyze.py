@@ -35,6 +35,9 @@ def _truth(form, b, p):
         return F_MS + b * per
     if form == "T_B":
         return F_MS + (b + 1) / 2.0 * per
+    if form == "T_1":
+        # No batch term: first-token time is the batch 1 time at every batch.
+        return F_MS + per
     if form == "cap":
         # A batched-token cap: first-token time does not slope with the batch.
         # It holds at the batch 1 value until b * p crosses the cap, then steps.
@@ -64,10 +67,10 @@ def _write_cell(tmp_path, form, name="synthetic", prompts=PROMPTS,
     return path
 
 
-def _run(tmp_path, **kw):
+def _run(tmp_path, label="synthetic", **kw):
     cells = b16.load_cells(str(tmp_path))
     results = [b16.analyze_cell(c, **kw) for c in cells]
-    return results, b16.summarize(results)
+    return results, b16.summarize(results, label)
 
 
 def test_tol_matches_bench_validate():
@@ -76,13 +79,28 @@ def test_tol_matches_bench_validate():
     assert b16.WORST_TOL == 2 * TOL
 
 
-@pytest.mark.parametrize("form", ["T_A", "T_B"])
+@pytest.mark.parametrize("form", ["T_A", "T_B", "T_1"])
 def test_recovers_planted_floor_and_rate(tmp_path, form):
     _write_cell(tmp_path, form)
     (res,), _ = _run(tmp_path)
     assert abs(res.fit.floor_ms - F_MS) / F_MS <= 0.02
     assert abs(res.fit.rate_tok_s - R_TOK_S) / R_TOK_S <= 0.02
     assert res.p1
+    # T_A, T_B and T_1 are all predicted from the cell's one F and one R.
+    assert {"T_A", "T_B", "T_1", "T_0"} <= set(res.forms)
+    # The planted form is recovered: its error is at the noise level.
+    assert res.forms[form].median_err <= 2 * NOISE
+    assert res.forms[form].worst_err <= 3 * NOISE
+
+
+def test_no_batch_term_fails_p3(tmp_path):
+    _write_cell(tmp_path, "T_1")
+    (res,), summary = _run(tmp_path)
+    assert res.p1
+    assert res.forms["T_1"].median_err <= 2 * NOISE
+    assert not res.p3["T_A"] and not res.p3["T_B"]
+    assert not summary["T_A"]["P3"] and not summary["T_B"]["P3"]
+    assert summary["pass"] is None
 
 
 @pytest.mark.parametrize("form,other", [("T_A", "T_B"), ("T_B", "T_A")])
@@ -92,8 +110,16 @@ def test_names_planted_form_as_the_pass(tmp_path, form, other):
     assert res.p2[form] and not res.p2[other]
     assert summary["pass"] == form
     assert summary[form]["P2"] and not summary[other]["P2"]
-    # T_0 has no batch term, so the planted form beats it.
+    # T_1 is the same fit with no batch term, so the planted form beats it.
     assert res.p3[form]
+    # T_0 enters no pass rule: a T_0 that beats every form changes nothing.
+    (cell,) = b16.load_cells(str(tmp_path))
+    measured = b16.configurations(cell.rows)
+    t0_best = b16.analyze_cell(
+        cell, baseline=lambda c: (lambda b, p, o: measured[(b, p, o)], 1e9))
+    assert t0_best.forms["T_0"].median_err == 0.0
+    assert t0_best.forms[form].median_err > 0.0
+    assert t0_best.p2 == res.p2 and t0_best.p3 == res.p3
     assert res.residual.startswith("slope")
 
 
@@ -167,6 +193,57 @@ def test_batches_near_sequence_limit_reported_apart(tmp_path):
     assert "at or near the sequence limit" in out.getvalue()
 
 
+def test_p1_requires_positive_rate(tmp_path):
+    rows = [{"batch": 1, "avg_prompt_tokens": p, "avg_output_tokens": 128,
+             "measured_ttft_ms": 500.0 - p / 100.0, "silicon": "h100-sxm",
+             "model_name": "llama3-8b"} for p in PROMPTS for _ in range(REPS)]
+    cell = b16.Cell("neg", "h100-sxm", "llama3-8b", "bf16", 2.0, None, rows)
+    res = b16.analyze_cell(cell)
+    assert res.fit.rate_tok_s < 0
+    assert not res.p1 and "not positive and finite" in res.p1_reason
+
+
+def test_confirmatory_p2_not_read_with_one_cell(tmp_path, capsys):
+    _write_cell(tmp_path, "T_A")
+    (res,), summary = _run(tmp_path, label="confirmatory")
+    assert res.p1 and res.forms["T_A"].median_err <= 2 * NOISE  # errors still printed
+    assert summary["p2_not_read"]
+    assert summary["T_A"]["P2"] is None and summary["T_A"]["P3"] is None
+    assert summary["pass"] is None
+    assert b16.main([str(tmp_path), "--read", "confirmatory"]) == 0
+    out = capsys.readouterr().out
+    assert "P2 not read" in out and "T_A: P2 not read" in out
+    assert "pass: T_A" not in out
+    t_a_row = next(line for line in out.splitlines() if line.strip().startswith("T_A  "))
+    assert t_a_row.split()[-3:-1] == ["n/r", "n/r"]  # P2 and P3 columns
+
+
+def test_confirmatory_p2_read_on_two_cells(tmp_path):
+    _write_cell(tmp_path, "T_A", name="sweep1", seed=1)
+    _write_cell(tmp_path, "T_A", name="sweep2", seed=2)
+    _, summary = _run(tmp_path, label="confirmatory")
+    assert not summary["p2_not_read"]
+    assert summary["T_A"]["P2"] and summary["T_A"]["P3"]
+    assert summary["pass"] == "T_A"
+
+
+def test_confirmatory_p2_not_read_when_a_sweep_fails_p1(tmp_path):
+    _write_cell(tmp_path, "T_A", name="sweep1", seed=1)
+    _write_cell(tmp_path, "T_A", name="sweep2", seed=2)
+    _write_cell(tmp_path, "T_A", name="sweep3", silicon="not-a-card")
+    _, summary = _run(tmp_path, label="confirmatory")
+    assert len(summary["cells_read"]) == 2
+    assert summary["p2_not_read"] and summary["T_A"]["P2"] is None
+
+
+def test_constants_fixed_by_the_registration():
+    assert b16.NEAR_LIMIT_FRACTION == 0.9
+    assert b16.STEP_SSE_RATIO == 0.25
+    assert b16.P1_MEDIAN == 0.05
+    assert b16.P4_MIN_CELLS == 4
+    assert b16.P2_MIN_CELLS == 2
+
+
 def test_p4_counts_bf16_llama_cells(tmp_path):
     for i in range(4):
         _write_cell(tmp_path, "T_B", name=f"cell{i}", seed=i)
@@ -192,6 +269,17 @@ def test_main_reads_directory(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "Read: synthetic" in out and "pass: T_A" in out
     assert "\u2014" not in out
+
+
+def test_runs_as_a_script_from_any_directory(tmp_path):
+    import subprocess
+    import sys
+    _write_cell(tmp_path, "T_A")
+    out = subprocess.run(
+        [sys.executable, str(ROOT / "registrations" / "b16_analyze.py"),
+         str(tmp_path), "--read", "synthetic"],
+        cwd=tmp_path, capture_output=True, text=True, check=True).stdout
+    assert "pass: T_A" in out
 
 
 def test_main_empty_directory(tmp_path):
