@@ -11,22 +11,21 @@ gap) per concurrency/context cell, and writes traces that `berth.calibrate`
 consumes directly. Stdlib-only (http.client + threads) so the box you rent
 needs nothing beyond Python.
 
-Mock mode (--mock) generates measurements from the analytical model + noise:
-the full pipeline (sweep -> JSONL -> calibrate -> MAPE) is testable with zero
-GPUs, and doubles as the CI smoke test. On real hardware the ONLY thing that
-changes is where the numbers come from.
+Mock sweeps (analytical model + noise) run through bench.mock_server, so this
+module never imports the estimator it exists to check: the full pipeline
+(sweep -> JSONL -> calibrate -> MAPE) stays testable with zero GPUs, and on
+real hardware the ONLY thing that changes is where the numbers come from.
 
 Usage (real):
     python -m bench.sounding --base-url http://HOST:8000 --silicon h100-sxm \
         --model llama3-8b --model-id meta-llama/Meta-Llama-3-8B --out traces.jsonl
 Usage (mock):
-    python -m bench.sounding --mock --silicon h100-sxm --model llama3-8b --out traces.jsonl
+    python -m bench.mock_server sweep --silicon h100-sxm --model llama3-8b --out traces.jsonl
 """
 
 import argparse
 import http.client
 import json
-import math
 import os
 import random
 import statistics
@@ -36,7 +35,7 @@ from urllib.parse import urlparse
 
 from berth.silicon import FLEET
 from berth.traces import TraceRecord
-from berth.workload import MODELS, WorkloadSpec, profile
+from berth.workload import MODELS
 
 DEFAULT_GRID = {
     "batch": [1, 4, 8, 16, 32],
@@ -231,24 +230,12 @@ def measure_cell(base_url, model_id, batch, prompt, output, api_key=None, rng=No
     return statistics.median(ttfts) * 1e3, statistics.median(tpots) * 1e3, prompt_toks
 
 
-# ---------------------------------------------------------------- mock path
-
-def measure_cell_mock(silicon, model_name, batch, prompt, output, rng):
-    """Analytical truth + 5% lognormal noise: validates the pipeline, not the model."""
-    from berth.estimate import estimate
-    hw = FLEET[silicon]
-    sig = profile(WorkloadSpec(model=MODELS[model_name], target_batch=batch,
-                               avg_prompt_tokens=prompt, avg_output_tokens=output))
-    e = estimate(sig, hw, hw.base_price_hr)
-    if not e.feasible:
-        return None
-    n = lambda: math.exp(rng.gauss(0.0, 0.05))
-    return e.ttft_ms * n(), e.tpot_ms * n()
-
-
 # ------------------------------------------------------------------- sweep
 
 def run_sweep(args) -> list[TraceRecord]:
+    if args.mock and not callable(getattr(args, "mock_measure", None)):
+        raise SystemExit("mock sweeps run through bench.mock_server "
+                         "(python -m bench.mock_server sweep ...)")
     rng = random.Random(args.seed)
     traces: list[TraceRecord] = []
     total = 0
@@ -263,7 +250,9 @@ def run_sweep(args) -> list[TraceRecord]:
     warmed: set[tuple] = set()   # cell keys whose cold-cache run was discarded
     for batch, prompt, output, _rep in cells:
                     if args.mock:
-                        m = measure_cell_mock(args.silicon, args.model,
+                        # The analytical mock lives in bench.mock_server and is
+                        # passed in: the instrument never imports the estimator.
+                        m = args.mock_measure(args.silicon, args.model,
                                               batch, prompt, output, rng)
                         if m is None:
                             continue
@@ -730,6 +719,9 @@ def main():
                    help="bearer token if the endpoint requires one "
                         "(default: $BERTH_API_KEY)")
     args = p.parse_args()
+    if args.mock:
+        p.error("mock sweeps moved: python -m bench.mock_server sweep "
+                "--silicon ... --model ... --out ...")
     if not args.mock and not (args.base_url and args.model_id):
         p.error("real mode requires --base-url and --model-id (or pass --mock)")
     if not args.mock:
