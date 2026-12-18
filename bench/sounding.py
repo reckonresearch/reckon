@@ -425,7 +425,7 @@ def provenance_of(traces: list[TraceRecord]) -> str:
     return kinds.pop() if kinds else "measured"
 
 
-# GPU names as nvidia-smi reports them, mapped to fleet keys. Substring match,
+# GPU names as nvidia-smi or rocm-smi report them, mapped to fleet keys. Substring match,
 # lowercased, first hit wins, so "NVIDIA H100 PCIe" and "H100 PCIe" both land.
 # Deliberately incomplete: an unrecognised card yields self_reported rather
 # than a guess, because a wrong mapping is worse than an absent one.
@@ -441,32 +441,74 @@ _SMI_TO_FLEET = {
 }
 
 
-def detect_silicon(timeout: int = 10):
-    """Ask the local box what it is. Returns (fleet_key, raw_name) or None.
+def parse_nvidia_smi(out: str) -> str:
+    """First GPU name from `nvidia-smi --query-gpu=name --format=csv,noheader`."""
+    return out.strip().splitlines()[0].strip() if out.strip() else ""
 
-    Only meaningful when the server runs on this machine. nvidia-smi is the
-    only thing here that knows the truth: an OpenAI-compatible endpoint does
-    not report its hardware, so for a remote server this is unanswerable and
-    the record stays self_reported.
+
+def parse_rocm_smi(out: str) -> str:
+    """First GPU product name from `rocm-smi --showproductname`.
+
+    rocm-smi prints one `GPU[i] : <field>: <value>` line per field. The
+    marketing name sits in "Card Series" on current releases and in
+    "Card Model" or "Device Name" on some others; the first non-empty one
+    of GPU[0] wins, in that order. A hex device ID alone is not a name.
     """
-    import shutil
-    import subprocess
-    if not shutil.which("nvidia-smi"):
-        return None
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=timeout, check=True).stdout
-    except (subprocess.SubprocessError, OSError):
-        return None
-    raw = out.strip().splitlines()[0].strip() if out.strip() else ""
-    if not raw:
-        return None
+    fields: dict = {}
+    for line in out.splitlines():
+        if not line.strip().startswith("GPU[0]"):
+            continue
+        parts = [x.strip() for x in line.split(":", 2)]
+        if len(parts) == 3 and parts[2] and parts[2].upper() != "N/A":
+            fields.setdefault(parts[1].lower(), parts[2])
+    for name in ("card series", "card model", "device name"):
+        v = fields.get(name, "")
+        if v and not v.lower().startswith("0x"):
+            return v
+    return ""
+
+
+# Vendor tools, tried in order. Each entry is (tool, command, parser); a
+# launch accelerator is added by appending its reader here and its names to
+# _SMI_TO_FLEET, without touching the callers (identity level "detected",
+# ADR-013).
+VENDOR_READERS = [
+    ("nvidia-smi", ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+     parse_nvidia_smi),
+    ("rocm-smi", ["rocm-smi", "--showproductname"], parse_rocm_smi),
+]
+
+
+def fleet_key_for(raw: str):
     low = raw.lower()
     for needle, key in _SMI_TO_FLEET.items():
         if needle in low:
-            return key, raw
-    return None, raw
+            return key
+    return None
+
+
+def detect_silicon(timeout: int = 10):
+    """Ask the local box what it is. Returns (fleet_key, raw_name) or None.
+
+    Only meaningful when the server runs on this machine. The vendor tool
+    (nvidia-smi, rocm-smi) is the only thing here that knows the truth: an
+    OpenAI-compatible endpoint does not report its hardware, so for a remote
+    server this is unanswerable and the record stays self_reported.
+    """
+    import shutil
+    import subprocess
+    for tool, cmd, parse in VENDOR_READERS:
+        if not shutil.which(tool):
+            continue
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True,
+                                 timeout=timeout, check=True).stdout
+        except (subprocess.SubprocessError, OSError):
+            continue
+        raw = parse(out)
+        if raw:
+            return fleet_key_for(raw), raw
+    return None
 
 
 def resolve_silicon_provenance(declared: str, base_url: str) -> str:
@@ -487,23 +529,24 @@ def resolve_silicon_provenance(declared: str, base_url: str) -> str:
 
     found = detect_silicon()
     if found is None:
-        print("NOTE: nvidia-smi unavailable, recording silicon as self_reported.")
+        print("NOTE: no vendor tool (nvidia-smi, rocm-smi) answered, recording "
+              "silicon as self_reported.")
         return "self_reported"
     key, raw = found
     if key is None:
-        print(f"NOTE: nvidia-smi reports {raw!r}, which is not in the fleet "
+        print(f"NOTE: the vendor tool reports {raw!r}, which is not in the fleet "
               f"registry, so it cannot be checked against --silicon "
               f"{declared!r}. Recording as self_reported.")
         return "self_reported"
     if key != declared:
         raise SystemExit(
-            f"--silicon says {declared!r} but nvidia-smi reports {raw!r} "
+            f"--silicon says {declared!r} but the vendor tool reports {raw!r} "
             f"({key!r}).\n"
             f"Every timing in this sweep would be real and every one would be "
             f"filed against hardware that never produced it, which no later "
             f"check can detect. Pass --silicon {key}, or run on the box you "
             f"meant to measure.")
-    print(f"nvidia-smi confirms {raw}, silicon provenance: captured")
+    print(f"vendor tool confirms {raw}, silicon provenance: captured")
     return "captured"
 
 
