@@ -5,13 +5,11 @@ data source changes (see docs/bench.md).
 Run: python tutorials/301_calibrate_from_traces.py
 Expected: holdout MAPE at/near the noise floor; fits with 95% CIs.
 """
-from types import SimpleNamespace
-
-from bench.run_sweep import DEFAULT_GRID, run_sweep
+from bench.mock_server import mock_args
+from bench.sounding import run_sweep
 from berth import FLEET, calibrate
 
-args = SimpleNamespace(mock=True, silicon="h100-sxm", model="llama3-8b",
-                       seed=7, grid=DEFAULT_GRID, base_url=None, model_id=None)
+args = mock_args("h100-sxm", "llama3-8b", seed=7)
 traces = run_sweep(args)
 fleet, report = calibrate(FLEET, traces)
 (mfu_lo, mfu_hi), (bw_lo, bw_hi) = report.ci95["h100-sxm"]

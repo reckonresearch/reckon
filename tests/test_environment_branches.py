@@ -22,6 +22,8 @@ from pathlib import Path
 KNOWN_FALLBACKS = {
     ("berth/declaration.py", "yaml"): "test_declaration.py, three tests",
     ("bench/microbench.py", "torch"): "test_environment_branches.py, skip path",
+    ("bench/mmlu_export.py", "huggingface_hub"): "test_m2_quality.py, missing-package path",
+    ("bench/mmlu_export.py", "pyarrow"): "test_m2_quality.py, missing-package path",
     ("bench/microbench.py", "torch_xla"): "no accelerator in CI, skip path tested below",
     ("bench/microbench.py", "torch_neuronx"): "no accelerator in CI, skip path tested below",
     ("berth/audit_writer.py", "anthropic"): "test_audit.py, missing-extra tests",

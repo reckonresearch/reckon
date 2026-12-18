@@ -11,22 +11,21 @@ gap) per concurrency/context cell, and writes traces that `berth.calibrate`
 consumes directly. Stdlib-only (http.client + threads) so the box you rent
 needs nothing beyond Python.
 
-Mock mode (--mock) generates measurements from the analytical model + noise:
-the full pipeline (sweep -> JSONL -> calibrate -> MAPE) is testable with zero
-GPUs, and doubles as the CI smoke test. On real hardware the ONLY thing that
-changes is where the numbers come from.
+Mock sweeps (analytical model + noise) run through bench.mock_server, so this
+module never imports the estimator it exists to check: the full pipeline
+(sweep -> JSONL -> calibrate -> MAPE) stays testable with zero GPUs, and on
+real hardware the ONLY thing that changes is where the numbers come from.
 
 Usage (real):
     python -m bench.sounding --base-url http://HOST:8000 --silicon h100-sxm \
         --model llama3-8b --model-id meta-llama/Meta-Llama-3-8B --out traces.jsonl
 Usage (mock):
-    python -m bench.sounding --mock --silicon h100-sxm --model llama3-8b --out traces.jsonl
+    python -m bench.mock_server sweep --silicon h100-sxm --model llama3-8b --out traces.jsonl
 """
 
 import argparse
 import http.client
 import json
-import math
 import os
 import random
 import statistics
@@ -36,7 +35,7 @@ from urllib.parse import urlparse
 
 from berth.silicon import FLEET
 from berth.traces import TraceRecord
-from berth.workload import MODELS, WorkloadSpec, profile
+from berth.workload import MODELS
 
 DEFAULT_GRID = {
     "batch": [1, 4, 8, 16, 32],
@@ -231,24 +230,12 @@ def measure_cell(base_url, model_id, batch, prompt, output, api_key=None, rng=No
     return statistics.median(ttfts) * 1e3, statistics.median(tpots) * 1e3, prompt_toks
 
 
-# ---------------------------------------------------------------- mock path
-
-def measure_cell_mock(silicon, model_name, batch, prompt, output, rng):
-    """Analytical truth + 5% lognormal noise: validates the pipeline, not the model."""
-    from berth.estimate import estimate
-    hw = FLEET[silicon]
-    sig = profile(WorkloadSpec(model=MODELS[model_name], target_batch=batch,
-                               avg_prompt_tokens=prompt, avg_output_tokens=output))
-    e = estimate(sig, hw, hw.base_price_hr)
-    if not e.feasible:
-        return None
-    n = lambda: math.exp(rng.gauss(0.0, 0.05))
-    return e.ttft_ms * n(), e.tpot_ms * n()
-
-
 # ------------------------------------------------------------------- sweep
 
 def run_sweep(args) -> list[TraceRecord]:
+    if args.mock and not callable(getattr(args, "mock_measure", None)):
+        raise SystemExit("mock sweeps run through bench.mock_server "
+                         "(python -m bench.mock_server sweep ...)")
     rng = random.Random(args.seed)
     traces: list[TraceRecord] = []
     total = 0
@@ -263,7 +250,9 @@ def run_sweep(args) -> list[TraceRecord]:
     warmed: set[tuple] = set()   # cell keys whose cold-cache run was discarded
     for batch, prompt, output, _rep in cells:
                     if args.mock:
-                        m = measure_cell_mock(args.silicon, args.model,
+                        # The analytical mock lives in bench.mock_server and is
+                        # passed in: the instrument never imports the estimator.
+                        m = args.mock_measure(args.silicon, args.model,
                                               batch, prompt, output, rng)
                         if m is None:
                             continue
@@ -425,7 +414,7 @@ def provenance_of(traces: list[TraceRecord]) -> str:
     return kinds.pop() if kinds else "measured"
 
 
-# GPU names as nvidia-smi reports them, mapped to fleet keys. Substring match,
+# GPU names as nvidia-smi or rocm-smi report them, mapped to fleet keys. Substring match,
 # lowercased, first hit wins, so "NVIDIA H100 PCIe" and "H100 PCIe" both land.
 # Deliberately incomplete: an unrecognised card yields self_reported rather
 # than a guess, because a wrong mapping is worse than an absent one.
@@ -441,32 +430,74 @@ _SMI_TO_FLEET = {
 }
 
 
-def detect_silicon(timeout: int = 10):
-    """Ask the local box what it is. Returns (fleet_key, raw_name) or None.
+def parse_nvidia_smi(out: str) -> str:
+    """First GPU name from `nvidia-smi --query-gpu=name --format=csv,noheader`."""
+    return out.strip().splitlines()[0].strip() if out.strip() else ""
 
-    Only meaningful when the server runs on this machine. nvidia-smi is the
-    only thing here that knows the truth: an OpenAI-compatible endpoint does
-    not report its hardware, so for a remote server this is unanswerable and
-    the record stays self_reported.
+
+def parse_rocm_smi(out: str) -> str:
+    """First GPU product name from `rocm-smi --showproductname`.
+
+    rocm-smi prints one `GPU[i] : <field>: <value>` line per field. The
+    marketing name sits in "Card Series" on current releases and in
+    "Card Model" or "Device Name" on some others; the first non-empty one
+    of GPU[0] wins, in that order. A hex device ID alone is not a name.
     """
-    import shutil
-    import subprocess
-    if not shutil.which("nvidia-smi"):
-        return None
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=timeout, check=True).stdout
-    except (subprocess.SubprocessError, OSError):
-        return None
-    raw = out.strip().splitlines()[0].strip() if out.strip() else ""
-    if not raw:
-        return None
+    fields: dict = {}
+    for line in out.splitlines():
+        if not line.strip().startswith("GPU[0]"):
+            continue
+        parts = [x.strip() for x in line.split(":", 2)]
+        if len(parts) == 3 and parts[2] and parts[2].upper() != "N/A":
+            fields.setdefault(parts[1].lower(), parts[2])
+    for name in ("card series", "card model", "device name"):
+        v = fields.get(name, "")
+        if v and not v.lower().startswith("0x"):
+            return v
+    return ""
+
+
+# Vendor tools, tried in order. Each entry is (tool, command, parser); a
+# launch accelerator is added by appending its reader here and its names to
+# _SMI_TO_FLEET, without touching the callers (identity level "detected",
+# ADR-013).
+VENDOR_READERS = [
+    ("nvidia-smi", ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+     parse_nvidia_smi),
+    ("rocm-smi", ["rocm-smi", "--showproductname"], parse_rocm_smi),
+]
+
+
+def fleet_key_for(raw: str):
     low = raw.lower()
     for needle, key in _SMI_TO_FLEET.items():
         if needle in low:
-            return key, raw
-    return None, raw
+            return key
+    return None
+
+
+def detect_silicon(timeout: int = 10):
+    """Ask the local box what it is. Returns (fleet_key, raw_name) or None.
+
+    Only meaningful when the server runs on this machine. The vendor tool
+    (nvidia-smi, rocm-smi) is the only thing here that knows the truth: an
+    OpenAI-compatible endpoint does not report its hardware, so for a remote
+    server this is unanswerable and the record stays self_reported.
+    """
+    import shutil
+    import subprocess
+    for tool, cmd, parse in VENDOR_READERS:
+        if not shutil.which(tool):
+            continue
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True,
+                                 timeout=timeout, check=True).stdout
+        except (subprocess.SubprocessError, OSError):
+            continue
+        raw = parse(out)
+        if raw:
+            return fleet_key_for(raw), raw
+    return None
 
 
 def resolve_silicon_provenance(declared: str, base_url: str) -> str:
@@ -487,23 +518,24 @@ def resolve_silicon_provenance(declared: str, base_url: str) -> str:
 
     found = detect_silicon()
     if found is None:
-        print("NOTE: nvidia-smi unavailable, recording silicon as self_reported.")
+        print("NOTE: no vendor tool (nvidia-smi, rocm-smi) answered, recording "
+              "silicon as self_reported.")
         return "self_reported"
     key, raw = found
     if key is None:
-        print(f"NOTE: nvidia-smi reports {raw!r}, which is not in the fleet "
+        print(f"NOTE: the vendor tool reports {raw!r}, which is not in the fleet "
               f"registry, so it cannot be checked against --silicon "
               f"{declared!r}. Recording as self_reported.")
         return "self_reported"
     if key != declared:
         raise SystemExit(
-            f"--silicon says {declared!r} but nvidia-smi reports {raw!r} "
+            f"--silicon says {declared!r} but the vendor tool reports {raw!r} "
             f"({key!r}).\n"
             f"Every timing in this sweep would be real and every one would be "
             f"filed against hardware that never produced it, which no later "
             f"check can detect. Pass --silicon {key}, or run on the box you "
             f"meant to measure.")
-    print(f"nvidia-smi confirms {raw}, silicon provenance: captured")
+    print(f"vendor tool confirms {raw}, silicon provenance: captured")
     return "captured"
 
 
@@ -687,6 +719,9 @@ def main():
                    help="bearer token if the endpoint requires one "
                         "(default: $BERTH_API_KEY)")
     args = p.parse_args()
+    if args.mock:
+        p.error("mock sweeps moved: python -m bench.mock_server sweep "
+                "--silicon ... --model ... --out ...")
     if not args.mock and not (args.base_url and args.model_id):
         p.error("real mode requires --base-url and --model-id (or pass --mock)")
     if not args.mock:

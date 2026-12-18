@@ -1,0 +1,6 @@
+{
+  "suites": {
+    "b14_mmlu": {"rules": "mmlu_letter_v1", "note": "B14 task set, registrations/B14_QUALITY_FLOOR.md"},
+    "fixture_exact": {"rules": "exact_text_v1", "note": "contract fixture: a suite added as data, no code change"}
+  }
+}
