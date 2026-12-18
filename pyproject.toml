@@ -76,3 +76,5 @@ ignore = ["E731"]  # lambdas as named objectives are the API's idiom
 "berth/silicon.py" = ["E501"]   # aligned fleet table: alignment > line length
 "berth/workload.py" = ["E501"]  # aligned model table
 "demo*.py" = ["E501"]         # demo print-format lines: table alignment > line length
+# Registered byte for byte (sha256 in B14_QUALITY_FLOOR.md); never reformatted.
+"registrations/b14_draw.py" = ["E401", "I001", "E702", "E741"]
