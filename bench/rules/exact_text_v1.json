@@ -1,0 +1,9 @@
+{
+  "rules_id": "exact_text_v1",
+  "version": "1.0.0",
+  "grader": "exact_text",
+  "strip": " \t\r\n",
+  "case": "lower",
+  "collapse_whitespace": true,
+  "unparseable_reason": "empty"
+}

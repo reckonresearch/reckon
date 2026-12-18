@@ -1,0 +1,11 @@
+{
+  "rules_id": "mmlu_letter_v1",
+  "version": "1.0.0",
+  "grader": "choice_letter",
+  "choices": ["A", "B", "C", "D"],
+  "strip": " \t\r\n",
+  "strip_prefix": ["(", "["],
+  "strip_suffix": [")", "]", ".", ":"],
+  "case": "upper",
+  "unparseable_reason": "unparseable"
+}
