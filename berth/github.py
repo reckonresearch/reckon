@@ -140,6 +140,11 @@ class GitHubClient:
                           {"title": title, "body": body, "head": branch,
                            "base": repo.default_branch})
 
+    def pr_state(self, repo: RepoTarget, number: int) -> str:
+        """open, merged or closed. Closed means a person said no."""
+        r = self._call("GET", f"/repos/{repo.owner}/{repo.name}/pulls/{number}")
+        return "merged" if r.get("merged") else r["state"]
+
     def merge(self, *_a, **_kw):
         """Refused. Merging requires a declared policy, so use merge_proposal.
 

@@ -7,7 +7,7 @@ Published because a measurement tool that has never been caught lying has not
 been used hard enough, and because the failures are more useful to anyone else
 measuring inference than the results are.
 
-**Five let bad data through. Seven rejected good data. Three were correct code that nothing could reach. One overstated a cause.** An earlier version of
+**Five let bad data through. Seven rejected good data. Four were correct code that nothing could reach. One overstated a cause.** An earlier version of
 this document had those the wrong way round, which understated the more
 serious of the two.
 
@@ -467,6 +467,30 @@ flags any cell where read is below copy. The unqualified key is deprecated.
 **Pinned by:** pending with schema 6. The test asserts that every bandwidth
 figure the corpus exports carries `copy` or `read` in its key, and that the
 datasheet table has no unqualified bandwidth column.
+
+---
+
+## 18. An undo that nothing called
+
+**Mechanism:** unreachable code. **Direction:** neither.
+
+`should_roll_back` decided when a move must be reverted, had tests for every
+branch, and was described in the module as the guardrail that matters most. No
+command called it, and no function carried out a revert. Next to it, the
+command line created an empty move history on every run, so the limit of one
+move a week per class allowed one per run.
+
+Found by searching for callers while adding a quality check, not by a failure.
+No live move is known to have been affected.
+
+**Rule: a guardrail is not finished until a test reaches it from the command a
+customer runs.**
+
+**Fix:** `undo` puts a move back, `berth quality after` calls it, and the move
+history is saved with the rest of the state.
+
+**Pinned by:** `test_a_move_is_undone_and_not_made_again` and
+`test_move_history_survives_between_runs` in `tests/test_quality.py`.
 
 ---
 

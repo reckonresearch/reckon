@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 
+from .quality import QualityEvidence
+
 
 class Trigger(StrEnum):
     """Why the agent woke up. Recorded on the proposal, because the reason a
@@ -46,6 +48,7 @@ class Trigger(StrEnum):
     CORPUS_CELL = "corpus_cell"          # a measurement replaced a prior
     SLO_CHANGE = "slo_change"            # the customer changed the bound
     STACK_VERSION = "stack_version"      # the serving stack cut a release
+    ROLLBACK = "rollback"                # an executed move did not hold up
     SCHEDULED = "scheduled"              # periodic re-check, no external event
 
 
@@ -98,6 +101,9 @@ class Decision:
     # itself, not a policy laid over it, which is why it lives in the decision
     # rather than in a threshold somewhere upstream.
     switching_cost: float = 0.03
+    # Whether answers stay right on the recommended placement. None means
+    # nobody has checked, which the proposal says.
+    quality: QualityEvidence | None = None
 
     @property
     def margin(self) -> float:
@@ -380,6 +386,16 @@ def build_proposal(watched: WatchedClass, trigger: Trigger, decision: Decision,
         "",
         f"**Basis:** {basis}.",
     ]
+
+    if d.quality is None:
+        lines += ["", "**Answer quality:** not checked. This compares cost and "
+                      "latency only."]
+    else:
+        q = d.quality
+        lines += ["", f"**Answer quality:** {q.from_right:,} of "
+                      f"{q.from_total:,} right on {q.from_placement}, "
+                      f"{q.to_right:,} of {q.to_total:,} on "
+                      f"{q.to_placement}, graded {q.at_utc[:10]}."]
 
     if not d.rests_on_measurement:
         lines += [
