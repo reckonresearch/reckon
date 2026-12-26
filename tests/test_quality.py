@@ -25,7 +25,7 @@ from berth.execute import (
     should_roll_back,
     undo,
 )
-from berth.github import GitHubClient, RepoTarget, open_proposal
+from berth.github import GitHubClient, GitHubError, RepoTarget, open_proposal
 from berth.quality import (
     QualityError,
     QualityEvidence,
@@ -43,7 +43,7 @@ RULE = QualityRule()
 
 
 def paired(n=1000, right=950, lost=10, gained=10, known=40, missed=0, **kw):
-    base = dict(workload_class="v", from_placement="a", to_placement="b", at_utc=AT)
+    base = dict(workload_class="v", model_id="x/y", from_placement="a", to_placement="b", at_utc=AT)
     return QualityEvidence(**{**base, **kw}, paired=True, from_right=right,
                            from_total=n, to_right=right - lost + gained,
                            to_total=n, only_from_right=lost,
@@ -51,7 +51,7 @@ def paired(n=1000, right=950, lost=10, gained=10, known=40, missed=0, **kw):
 
 
 def live(r1, n1, r2, n2, known=40, missed=0):
-    return QualityEvidence("v", "a", "b", AT, False, r1, n1, r2, n2, 0, 0, known, missed)
+    return QualityEvidence("v", "x/y", "a", "b", AT, False, r1, n1, r2, n2, 0, 0, known, missed)
 
 
 # ---------------------------------------------------------- the verdicts
@@ -120,7 +120,7 @@ def test_an_unchanged_model_usually_passes_with_enough_examples():
 
 # ------------------------------------------------------- counting results
 
-KW = dict(workload_class="v", from_placement="a", to_placement="b")
+KW = dict(workload_class="v", model_id="x/y", from_placement="a", to_placement="b")
 
 
 def test_a_missing_grade_counts_against_the_move():
@@ -148,7 +148,7 @@ def test_unreadable_results_are_refused(tmp_path, text):
 
 def test_edited_counts_that_do_not_add_up_are_refused(tmp_path):
     save(paired(), tmp_path / "v.json")
-    assert load_dir(tmp_path)[("v", "a", "b")] == paired()
+    assert load_dir(tmp_path)[("v", "x/y", "a", "b")] == paired()
     d = json.loads((tmp_path / "v.json").read_text())
     d["to_right"] = 999
     (tmp_path / "v.json").write_text(json.dumps(d))
@@ -196,7 +196,8 @@ def test_the_limits_are_read_from_the_declaration():
     assert p.quality.max_drop == 0.01 and not p.allow_unchecked_quality
     waived = parse(_raw(allow_unchecked_quality=True, reason="r")).autonomy["v"]
     assert waived.allow_unchecked_quality
-    for bad in (dict(allow_unchecked_quality=True), dict(quality_max_drop=0)):
+    for bad in (dict(allow_unchecked_quality=True), dict(quality_max_drop=0),
+                dict(quality_max_drop="two")):
         with pytest.raises(DeclarationError):
             parse(_raw(**bad))
 
@@ -236,10 +237,14 @@ class FakeGitHub:
 
     def __init__(self, text):
         self.main, self.branches, self.merged = text, {}, []
+        self.opened, self.state, self.block = 0, {}, False
 
     def __call__(self, method, url, token, body=None):
         if "/git/ref/" in url:
             return {"object": {"sha": "s"}}
+        if "/pulls/" in url and method == "GET":
+            s = self.state[int(url.rsplit("/", 1)[1])]
+            return {"state": "open" if s == "open" else "closed", "merged": s == "merged"}
         if method == "GET":
             return {"content": base64.b64encode(self.main.encode()).decode(), "sha": "f"}
         if url.endswith("/git/refs"):
@@ -252,7 +257,11 @@ class FakeGitHub:
             return {}
         if url.endswith("/pulls"):
             self.last = body["head"]
-            return {"number": len(self.branches), "html_url": "pr", "title": body["title"]}
+            self.opened += 1
+            self.state[self.opened] = "open"
+            return {"number": self.opened, "html_url": f"pr/{self.opened}", "title": body["title"]}
+        if self.block:
+            raise GitHubError("405: required checks have not passed")
         self.main = self.branches["refs/heads/" + self.last]
         self.merged.append(body["commit_message"])
         return {}
@@ -303,6 +312,71 @@ def test_move_history_survives_between_runs():
     assert not ok and "rate limit" in why
 
 
+def _undo(client, state, policy=RUN, minutes=0):
+    return undo(client, REPO, W, policy, state, "too slow", open_proposal_fn=open_proposal,
+                now=NOW + timedelta(minutes=minutes))
+
+
+def test_a_blocked_undo_is_picked_up_and_not_opened_twice():
+    gh, client, state = _moved()
+    gh.block, before = True, gh.opened
+    for i in range(3):
+        with pytest.raises(GitHubError):
+            _undo(client, state, minutes=i)
+        state = ExecutionState.from_json(json.loads(json.dumps(state.to_json())))
+    gh.block = False
+    assert _undo(client, state, minutes=9)[0]
+    assert gh.opened == before + 1 and gh.main == "  accelerator: a\n"
+
+
+def test_waiting_for_a_person_opens_one_request_and_notices_the_answer():
+    gh, client, state = _moved()
+    before = gh.opened
+    assert [_undo(client, state, AutonomyPolicy(), i)[0] for i in range(3)] == [False] * 3
+    assert gh.opened == before + 1
+    gh.state[gh.opened] = "merged"
+    assert _undo(client, state, AutonomyPolicy())[0] and state.records[-1].rolled_back
+
+
+def test_an_undo_a_person_closed_is_not_forced_through():
+    gh, client, state = _moved()
+    _undo(client, state, AutonomyPolicy())
+    gh.state[gh.opened] = "closed"
+    with pytest.raises(Refused, match="person closed"):
+        _undo(client, state)
+
+
+def test_evidence_for_another_model_does_not_count():
+    gh = FakeGitHub("  accelerator: a\n")
+    p = build_proposal(W, Trigger.PRICE_CHANGE, decision(paired(model_id="x/old")),
+                       config_diff="", traces_url="")
+    rec = execute(GitHubClient("t", request=gh), REPO, p, RUN, ExecutionState(),
+                  open_proposal_fn=open_proposal, now=NOW)
+    assert not rec.executed and "x/old" in rec.reason
+
+
+@pytest.mark.parametrize("bad", [dict(to_placement="a"), dict(at_utc="2026-08-10T00:00:00"),
+                                 dict(at_utc="yesterday")])
+def test_evidence_that_makes_no_sense_is_refused(bad):
+    with pytest.raises(QualityError):
+        paired(**bad)
+
+
+def test_looking_every_day_does_not_undo_a_good_move():
+    """At 95 percent a look, thirty looks undid an unchanged model 1 time in 5."""
+    r, undone = random.Random(5), 0
+    for _ in range(200):
+        a = b = n = 0
+        for _ in range(30):
+            n += 50
+            a += sum(r.random() < .95 for _ in range(50))
+            b += sum(r.random() < .95 for _ in range(50))
+            if back(quality=live(a, n, b, n))[0]:
+                undone += 1
+                break
+    assert undone <= 12
+
+
 # -------------------------------------------------------- from the terminal
 
 def _files(tmp_path, lost=0, n=1000):
@@ -328,7 +402,7 @@ def test_before_writes_evidence_pilot_can_read(tmp_path, capsys):
     args = _files(tmp_path)
     assert _run(["quality", "before", *args, "--to", "b", "--out", str(out / "v.json")]) == 0
     assert "HOLDS" in capsys.readouterr().out
-    assert ("v", "a", "b") in load_dir(out)
+    assert ("v", "x/y", "a", "b") in load_dir(out)
     assert _run(["quality", "before", *_files(tmp_path, lost=80), "--to", "b"]) == 1
 
 
@@ -349,3 +423,16 @@ def test_live_moves_need_somewhere_to_remember_them(tmp_path):
     args = _files(tmp_path)
     with pytest.raises(SystemExit, match="--state"):
         _run(["pilot", *args[:2], "--live", "--repo", "o/r"])
+
+
+@pytest.mark.needs_pyyaml
+def test_a_slow_move_can_be_undone_with_no_graded_answers(tmp_path, capsys):
+    """A latency breach is the emergency. Nobody has grades in hand for it."""
+    st = tmp_path / "state.json"
+    rec = ExecutionRecord("v", "a", "b", "2026-08-12T14:00:00Z", True, "r", "pr", .6)
+    st.write_text(json.dumps({"moves": ExecutionState([rec]).to_json()}))
+    args = ["quality", "after", *_files(tmp_path)[:4], "--state", str(st)]
+    assert _run([*args, "--breaches", "9"]) == 1
+    assert "UNDO: the service level" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="nothing to review"):
+        _run(args)

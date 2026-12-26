@@ -21,7 +21,7 @@ from berth.quality import QualityEvidence
 NOW = datetime(2026, 8, 12, 14, 0, tzinfo=UTC)   # a Wednesday
 
 
-HOLDS = QualityEvidence("v", "h100-pcie", "mi300x", "2026-08-10T00:00:00Z",
+HOLDS = QualityEvidence("v", "x/y", "h100-pcie", "mi300x", "2026-08-10T00:00:00Z",
                         True, 950, 1000, 950, 1000, 10, 10, 40, 0)
 
 

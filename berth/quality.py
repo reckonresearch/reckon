@@ -39,6 +39,12 @@ from pathlib import Path
 from .holdout import wilson_interval
 
 Z95 = 1.6448536269514722     # one-sided 95 percent, as registered for B14
+# While a trial is open its answers are looked at again and again, and at 95
+# percent each look is another chance to undo a good move. In simulation,
+# thirty daily looks at an unchanged model undid it 21 percent of the time at
+# 50 answers a side a day. At this level it is 3
+# percent, and a real 5 point fall is still caught, in 8 days at the median.
+Z_OPEN = 2.807
 
 
 class QualityError(ValueError):
@@ -83,6 +89,7 @@ class QualityEvidence:
     support."""
 
     workload_class: str
+    model_id: str                 # a grade says nothing about another model
     from_placement: str
     to_placement: str
     at_utc: str
@@ -102,6 +109,15 @@ class QualityEvidence:
                              (self.missed, self.known_wrong)):
             if not 0 <= right <= total:
                 raise QualityError(f"{right} of {total} is not a count")
+        if self.from_placement == self.to_placement:
+            raise QualityError(f"both sides are {self.to_placement!r}, so "
+                               f"this is not about a move")
+        try:
+            aware = _utc(self.at_utc).tzinfo is not None
+        except ValueError:
+            aware = False
+        if not aware:
+            raise QualityError(f"at_utc {self.at_utc!r} is not a time with a zone")
         if min(self.from_total, self.to_total) < 1:
             raise QualityError("no graded answers on one side")
         if self.paired:
@@ -120,8 +136,10 @@ class QualityEvidence:
         """Observed fall in the share of right answers. Negative is better."""
         return self.from_right / self.from_total - self.to_right / self.to_total
 
-    def verdict(self, rule: QualityRule,
-                now: datetime | None = None) -> tuple[Verdict, str]:
+    def verdict(self, rule: QualityRule, now: datetime | None = None, *,
+                open_trial: bool = False) -> tuple[Verdict, str]:
+        """`open_trial` means this will be looked at again, so calling the
+        answers worse takes stronger evidence."""
         now = now or datetime.now(UTC)
         seen = (f"{self.from_right / self.from_total:.1%} right on "
                 f"{self.from_placement} ({self.from_total:,} graded), "
@@ -130,13 +148,13 @@ class QualityEvidence:
 
         # Worse is reported even from old evidence or an untested check. A
         # problem found with a poor instrument is still worth stopping for.
-        if self.drop > rule.max_drop and self._shown_worse():
+        if (self.drop > rule.max_drop
+                and self._shown_worse(Z_OPEN if open_trial else Z95)):
             return Verdict.WORSE, (f"{seen}. The fall of {self.drop:.1%} is "
                                    f"larger than the {rule.max_drop:.1%} "
                                    f"allowed and larger than chance")
 
-        age = (now - datetime.fromisoformat(
-            self.at_utc.replace("Z", "+00:00"))).total_seconds() / 86400
+        age = (now - _utc(self.at_utc)).total_seconds() / 86400
         if not -1 <= age <= rule.max_age_days:
             return Verdict.UNPROVEN, (
                 f"the quality evidence is dated {self.at_utc[:10]} and the "
@@ -163,22 +181,26 @@ class QualityEvidence:
                             self.from_total, margin) <= -Z95
         return self._live_bounds()[1] < margin
 
-    def _shown_worse(self) -> bool:
+    def _shown_worse(self, z: float) -> bool:
         if self.paired:
             # Score test at no difference: the usual McNemar statistic.
             b, c = self.only_from_right, self.only_to_right
-            return b + c > 0 and (b - c) / math.sqrt(b + c) > Z95
-        return self._live_bounds()[0] > 0
+            return b + c > 0 and (b - c) / math.sqrt(b + c) > z
+        return self._live_bounds(z)[0] > 0
 
-    def _live_bounds(self) -> tuple[float, float]:
+    def _live_bounds(self, z: float = Z95) -> tuple[float, float]:
         """Newcombe's interval for a difference between two separate rates,
         built from each leg's Wilson interval so it stays honest near 0 and 1."""
         p1, p2 = self.from_right / self.from_total, self.to_right / self.to_total
-        lo1, hi1 = wilson_interval(self.from_right, self.from_total, Z95)
-        lo2, hi2 = wilson_interval(self.to_right, self.to_total, Z95)
+        lo1, hi1 = wilson_interval(self.from_right, self.from_total, z)
+        lo2, hi2 = wilson_interval(self.to_right, self.to_total, z)
         d = p1 - p2
         return (d - math.hypot(p1 - lo1, hi2 - p2),
                 d + math.hypot(hi1 - p1, p2 - lo2))
+
+
+def _utc(text: str) -> datetime:
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
 def _tango_z(b: int, c: int, n: int, margin: float) -> float:
@@ -223,7 +245,7 @@ def read_results(path) -> dict[str, bool | None]:
     return out
 
 
-def compare(before: dict, after: dict, *, workload_class: str,
+def compare(before: dict, after: dict, *, workload_class: str, model_id: str,
             from_placement: str, to_placement: str, paired: bool,
             known_wrong: int = 0, missed: int = 0,
             at_utc: str = "") -> QualityEvidence:
@@ -243,7 +265,7 @@ def compare(before: dict, after: dict, *, workload_class: str,
     if paired:
         b = sum(old[k] and not new[k] for k in old)
         c = sum(new[k] and not old[k] for k in old)
-    return QualityEvidence(workload_class, from_placement, to_placement, at,
+    return QualityEvidence(workload_class, model_id, from_placement, to_placement, at,
                            paired, sum(old.values()), len(old),
                            sum(new.values()), len(new), b, c,
                            known_wrong, missed)
@@ -254,7 +276,7 @@ def save(evidence: QualityEvidence, path):
                           encoding="utf-8")
 
 
-def load_dir(path) -> dict[tuple[str, str, str], QualityEvidence]:
+def load_dir(path) -> dict[tuple[str, str, str, str], QualityEvidence]:
     """Every evidence file in a directory, keyed by the move it is about."""
     out: dict = {}
     for f in sorted(Path(path).glob("*.json")):
@@ -262,7 +284,7 @@ def load_dir(path) -> dict[tuple[str, str, str], QualityEvidence]:
             e = QualityEvidence(**json.loads(f.read_text(encoding="utf-8")))
         except (ValueError, TypeError) as err:
             raise QualityError(f"{f}: {err}") from err
-        key = (e.workload_class, e.from_placement, e.to_placement)
-        if key not in out or e.at_utc > out[key].at_utc:
+        key = (e.workload_class, e.model_id, e.from_placement, e.to_placement)
+        if key not in out or _utc(e.at_utc) > _utc(out[key].at_utc):
             out[key] = e
     return out

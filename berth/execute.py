@@ -136,6 +136,8 @@ class ExecutionRecord:
     expected_cost: float = 0.0       # per Mtok, what the move was meant to cost
     rolled_back: bool = False
     rollback_reason: str = ""
+    undo_number: int = 0             # the pull request that puts it back
+    undo_url: str = ""
 
 
 @dataclass
@@ -174,7 +176,8 @@ class ExecutionState:
 
 def may_execute(decision, policy: AutonomyPolicy, state: ExecutionState,
                 workload_class: str, *, now: datetime | None = None,
-                moves_already: int = 0) -> tuple[bool, str]:
+                moves_already: int = 0,
+                model_id: str = "") -> tuple[bool, str]:
     """Whether this decision may be executed unattended.
 
     Returns (permitted, reason). The reason is recorded either way. Every
@@ -213,6 +216,9 @@ def may_execute(decision, policy: AutonomyPolicy, state: ExecutionState,
         if ((q.workload_class, q.from_placement, q.to_placement)
                 != (workload_class, decision.incumbent, decision.recommended)):
             return False, ("the quality evidence is about a different move")
+        if model_id and q.model_id != model_id:
+            return False, (f"the quality evidence is for {q.model_id}, and "
+                           f"this class runs {model_id}")
         verdict, why = q.verdict(policy.quality, now)
         if verdict != Verdict.HOLDS:
             return False, f"answer quality is {verdict.value}: {why}"
@@ -297,7 +303,8 @@ def should_roll_back(policy: AutonomyPolicy, breaches: int,
                       f"bound reverts regardless of what it saved")
 
     if quality is not None or (closing and not policy.allow_unchecked_quality):
-        verdict, why = (quality.verdict(policy.quality, now) if quality else
+        verdict, why = (quality.verdict(policy.quality, now, open_trial=not closing)
+                        if quality else
                         (Verdict.UNPROVEN, "no live answers were graded"))
         if verdict == Verdict.WORSE:
             return True, f"the answers got worse. {why}"
@@ -341,7 +348,8 @@ def execute(client, repo, proposal, policy: AutonomyPolicy,
 
     permitted, reason = may_execute(
         d, policy, state, cls, now=now,
-        moves_already=state.moves_this_pass(now - timedelta(hours=1)))
+        moves_already=state.moves_this_pass(now - timedelta(hours=1)),
+        model_id=proposal.watched.model_id)
 
     if not permitted:
         rec = ExecutionRecord(cls, d.incumbent, d.recommended, stamp,
@@ -367,6 +375,10 @@ def undo(client, repo, watched, policy: AutonomyPolicy,
 
     Where the policy no longer allows moves, the pull request is opened and a
     person merges it. The move is marked undone only once it is.
+
+    Safe to call again. An undo that could not be merged, because a check was
+    pending or a person has not got to it, is picked up where it stopped
+    instead of opening a second pull request.
     """
     from .agent import Decision, Proposal, Trigger, default_diff
 
@@ -380,6 +392,20 @@ def undo(client, repo, watched, policy: AutonomyPolicy,
     if not reason:
         raise Refused("an undo needs a reason, because it blocks the same "
                       "move from being made again")
+
+    if rec.undo_number:
+        found = client.pr_state(repo, rec.undo_number)
+        if found == "closed":
+            raise Refused(f"a person closed {rec.undo_url} without merging it, "
+                          f"so the move stays until they decide otherwise")
+        if found == "open" and policy.level != Autonomy.PROPOSE:
+            client.merge_proposal(repo, {"number": rec.undo_number,
+                                         "title": f"undo {rec.workload_class}"},
+                                  policy_reason=f"Undo. {reason}")
+            found = "merged"
+        if found == "merged":
+            rec.rolled_back, rec.rollback_reason = True, reason
+        return rec.rolled_back, rec.undo_url
 
     # Costs are not restated: this is not a claim that the old place is cheaper.
     back = Decision(recommended=rec.from_placement, incumbent=rec.to_placement,
@@ -395,6 +421,8 @@ def undo(client, repo, watched, policy: AutonomyPolicy,
               f"**Why:** {reason}.\n\nThe move was: {rec.pull_request}")),
         branch_prefix=f"berth/undo-{now.strftime('%Y%m%d%H%M%S')}")
     pr = result.get("html_url") or str(result.get("number", ""))
+    # Remembered before the merge is tried, because the merge can be refused.
+    rec.undo_number, rec.undo_url = int(result.get("number") or 0), pr
     if policy.level == Autonomy.PROPOSE:
         return False, pr
     client.merge_proposal(repo, result, policy_reason=f"Undo. {reason}")

@@ -155,6 +155,10 @@ berth quality after --classes .berth/classes.yaml --class voice --state pilot.js
   --old-results held_back.jsonl --new-results moved.jsonl --known-wrong 40 --closing
 ```
 
+A move that is too slow or costs too much can be put back at once, with no
+graded answers: `berth quality after ... --breaches 3 --live`. If GitHub
+refuses the merge, run it again and it picks up the same pull request.
+
 Plan on 1,000 to 1,500 examples to show a fall is under the default 2 points.
 You run `after` on a schedule. Pilot does not collect or grade live answers,
 and nothing here splits traffic: see the holdout protocol for that. This has

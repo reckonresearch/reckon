@@ -24,6 +24,9 @@
 - Three verdicts: holds, worse, unproven. Unproven never permits a move, and
   reverts one when its trial closes.
 - A move that was undone is not made again unattended.
+- Evidence names the model it was collected on and does not count for another.
+- An undo that GitHub refused to merge is picked up on the next run instead of
+  opening a second pull request. One that a person closed is left closed.
 
 - `berth audit`, a one-page audit note for one measured cell in
   `data/measured`. The extractor builds a facts table from the cell file and

@@ -296,7 +296,8 @@ def cmd_pilot(args):
                             1.0, 0, 0, True)
         decisions[w.workload_class] = rec
         d = rec.to_decision()
-        d.quality = evidence.get((w.workload_class, d.incumbent, d.recommended))
+        d.quality = evidence.get((w.workload_class, w.model_id, d.incumbent,
+                                  d.recommended))
         return d
 
     # Delivery, only when --live and a token is present. Without both, the
@@ -371,7 +372,10 @@ def _save_moves(path, exec_state):
     p = Path(path)
     saved = _json.loads(p.read_text()) if p.exists() else {}
     saved["moves"] = exec_state.to_json()
-    p.write_text(_json.dumps(saved, indent=2))
+    # Written beside and swapped in, so a crash cannot leave half a history.
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(_json.dumps(saved, indent=2))
+    tmp.replace(p)
 
 
 def cmd_quality(args):
@@ -386,6 +390,7 @@ def cmd_quality(args):
 
     from berth.declaration import DeclarationError, load_yaml
     from berth.execute import AutonomyPolicy, ExecutionState, Refused, should_roll_back, undo
+    from berth.github import GitHubError
     from berth.quality import QualityError, Verdict, compare, read_results, save
 
     path = Path(args.classes)
@@ -398,12 +403,18 @@ def cmd_quality(args):
         if watched is None:
             raise SystemExit(f"{path} declares no class {args.workload_class!r}")
         policy = decl.autonomy.get(args.workload_class, AutonomyPolicy())
-        before = read_results(args.old_results)
-        after = read_results(args.new_results)
-        common = dict(workload_class=args.workload_class,
+        if bool(args.old_results) != bool(args.new_results):
+            raise SystemExit("--old-results and --new-results go together")
+        graded = bool(args.old_results)
+        if graded:
+            before = read_results(args.old_results)
+            after = read_results(args.new_results)
+        common = dict(model_id=watched.model_id, workload_class=args.workload_class,
                       known_wrong=args.known_wrong, missed=args.missed)
 
         if args.when == "before":
+            if not graded:
+                raise SystemExit("before needs --old-results and --new-results")
             if not args.to:
                 raise SystemExit("before needs --to, the placement being tried")
             ev = compare(before, after, paired=True, to_placement=args.to,
@@ -423,10 +434,18 @@ def cmd_quality(args):
         move = state.last_move(args.workload_class)
         if move is None or move.rolled_back:
             raise SystemExit(f"{args.workload_class} has no move to review")
-        ev = compare(before, after, paired=False,
-                     from_placement=move.from_placement,
-                     to_placement=move.to_placement, **common)
-        print(ev.verdict(policy.quality)[1] + ".")
+        if not (graded or args.breaches or args.cost or args.closing):
+            raise SystemExit("nothing to review. Give graded answers, "
+                             "--breaches, --cost or --closing")
+        ev = None
+        if graded:
+            ev = compare(before, after, paired=False,
+                         from_placement=move.from_placement,
+                         to_placement=move.to_placement, **common)
+            print(ev.verdict(policy.quality,
+                             open_trial=not args.closing)[1] + ".")
+        else:
+            print("No graded answers were given, so quality was not reviewed.")
         back, reason = should_roll_back(
             policy, args.breaches, args.cost or 0.0, move.expected_cost,
             quality=ev, closing=args.closing)
@@ -441,13 +460,18 @@ def cmd_quality(args):
         if not token or not args.repo or "/" not in args.repo:
             raise SystemExit("--live needs GITHUB_TOKEN and --repo owner/name")
         from berth.github import GitHubClient, open_proposal
-        merged, pr = undo(GitHubClient(token),
-                          decl.repo_target(*args.repo.split("/", 1)), watched,
-                          policy, state, reason.rstrip("."),
-                          open_proposal_fn=open_proposal)
-        _save_moves(args.state, state)
+        try:
+            merged, pr = undo(GitHubClient(token),
+                              decl.repo_target(*args.repo.split("/", 1)),
+                              watched, policy, state, reason.rstrip("."),
+                              open_proposal_fn=open_proposal)
+        finally:
+            _save_moves(args.state, state)     # it may have opened and not merged
         print(f"{'Put back' if merged else 'Waiting for someone to merge'}: {pr}")
         return 1
+    except GitHubError as e:
+        raise SystemExit(f"NOT PUT BACK. {e}\nRun this again to pick up the "
+                         f"same undo, or put it back by hand.") from None
     except (QualityError, DeclarationError, Refused) as e:
         raise SystemExit(str(e)) from None
 
@@ -636,9 +660,10 @@ def build_parser():
     qu.add_argument("when", choices=("before", "after"))
     qu.add_argument("--classes", required=True, help="the declaration")
     qu.add_argument("--class", dest="workload_class", required=True)
-    qu.add_argument("--old-results", required=True,
-                    help='JSON lines of {"id", "ok"} from where it runs now')
-    qu.add_argument("--new-results", required=True,
+    qu.add_argument("--old-results",
+                    help='JSON lines of {"id", "ok"} from where it runs now. '
+                         "after: leave both out to act on --breaches or --cost")
+    qu.add_argument("--new-results",
                     help="the same from the new placement")
     qu.add_argument("--known-wrong", type=int, default=0,
                     help="how many known-wrong answers your check was tried on")

@@ -43,7 +43,7 @@ from dataclasses import dataclass as _dc
 from berth.agent import WatchedClass
 from berth.execute import Autonomy, AutonomyPolicy
 from berth.github import RepoTarget
-from berth.quality import QualityError, QualityRule
+from berth.quality import QualityRule
 
 CONFIG_PATH = ".berth/classes.yaml"
 
@@ -249,7 +249,7 @@ def parse(raw: dict, repo: str = "") -> Declaration:
                 max_drop=float(blk.get("quality_max_drop", 0.02)),
                 max_missed=float(blk.get("quality_max_missed", 0.10)),
                 max_age_days=int(blk.get("quality_max_age_days", 30)))
-        except QualityError as e:
+        except (TypeError, ValueError) as e:       # QualityError is a ValueError
             raise DeclarationError(f"class {c['name']!r}: {e}") from None
         auto[c["name"]] = AutonomyPolicy(
             quality=rule,
