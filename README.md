@@ -106,6 +106,7 @@ cost per compliant token is not high, it is undefined.
 | `berth premium` | rank placements and show the premium for choosing wrong |
 | `berth versus` | self-host or API, on one axis |
 | `berth pilot` | one pass of the agent. Shadow by default |
+| `berth quality` | whether answers are still right, before a move or after it |
 | `berth holdout` | check a holdout assignment before opening a period |
 | `berth audit` | a one-page note on one measured cell, every figure cited to its source line |
 
@@ -139,6 +140,25 @@ It cannot write to a default branch, cannot touch a path you did not declare,
 and cannot merge without the policy that permitted it recorded in the merge
 commit. Reverting a move is reverting a commit, and deleting
 `.berth/classes.yaml` stops everything.
+
+**It checks the answers, not only the price.** A cheaper placement can meet
+your latency bound and still answer worse. Before an unattended move, both
+placements answer the same examples and you grade them. After it, you grade a
+sample of live answers. If they got worse, or the trial ends without showing
+they held, the move is put back.
+
+```
+berth quality before --classes .berth/classes.yaml --class voice --to l40s \
+  --old-results old.jsonl --new-results new.jsonl --known-wrong 40 --out .berth/quality/voice.json
+pilot --classes .berth/classes.yaml --quality .berth/quality --state pilot.json --live --repo you/deploy
+berth quality after --classes .berth/classes.yaml --class voice --state pilot.json \
+  --old-results held_back.jsonl --new-results moved.jsonl --known-wrong 40 --closing
+```
+
+Plan on 1,000 to 1,500 examples to show a fall is under the default 2 points.
+You run `after` on a schedule. Pilot does not collect or grade live answers,
+and nothing here splits traffic: see the holdout protocol for that. This has
+been tested against a simulated repository, not a customer's.
 
 Most passes produce nothing, and that is the design. An agent that proposes
 every week gets muted, and a muted agent is worse than none because it looks
@@ -176,15 +196,16 @@ validator are standard library only; the model call needs the optional
 
 ## When it is wrong
 
-[`DEFECTS.md`](https://github.com/reckonresearch/reckon/blob/main/DEFECTS.md) is the register: sixteen instrument failures (numbered to 17), what
+[`DEFECTS.md`](https://github.com/reckonresearch/reckon/blob/main/DEFECTS.md) is the register: seventeen instrument failures (numbered to 18), what
 caused each, how it was caught, and the test that fails if it returns.
 
 Five let bad data through. **Seven rejected good data**, which is the more
 dangerous direction, because a false negative is caught downstream eventually
 and a false positive is silent. One of them nearly discarded the most valuable
-cell in the corpus. **Three were correct code that nothing could reach**, which
-no unit test can catch. One overstated a cause. The most recent, 17, is Defect 5
+cell in the corpus. **Four were correct code that nothing could reach**, which
+no unit test can catch. One overstated a cause. Defect 17 is Defect 5
 recurring outside the package: the type guard held, the published number did not.
+The most recent, 18, is an undo that no command called.
 
 Only physical impossibility refuses a file. Everything else prints and passes.
 

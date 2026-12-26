@@ -257,6 +257,25 @@ def cmd_pilot(args):
               f"source looks like and fires nothing, because we do not yet "
               f"know whether anything changed.")
 
+    from berth.execute import Autonomy, ExecutionState
+    from berth.quality import QualityError, load_dir
+    exec_state = ExecutionState()
+    if args.state and Path(args.state).exists():
+        exec_state = ExecutionState.from_json(saved.get("moves", []))
+    if (args.live and not args.state
+            and any(p.level in (Autonomy.WINDOW, Autonomy.EXECUTE)
+                    for p in decl.autonomy.values())):
+        raise SystemExit("--live needs --state when a class may move "
+                         "unattended. Without it every pass forgets the last "
+                         "move, so the limit on how often a class moves "
+                         "cannot hold.")
+    evidence = {}
+    if args.quality:
+        try:
+            evidence = load_dir(args.quality)
+        except QualityError as e:
+            raise SystemExit(str(e)) from None
+
     detect = build_detector(ws, stack_repos=["vllm-project/vllm",
                                              "sgl-project/sglang"])
     detect.poll([c.model_id for c in decl.classes])
@@ -276,7 +295,9 @@ def cmd_pilot(args):
             return Decision(w.current_silicon, w.current_silicon, 0.0, 0.0,
                             1.0, 0, 0, True)
         decisions[w.workload_class] = rec
-        return rec.to_decision()
+        d = rec.to_decision()
+        d.quality = evidence.get((w.workload_class, d.incumbent, d.recommended))
+        return d
 
     # Delivery, only when --live and a token is present. Without both, the
     # pass decides and records and touches nothing, which is the same shape
@@ -292,18 +313,21 @@ def cmd_pilot(args):
                 "refusing: you would believe it ran.")
         if not args.repo:
             raise SystemExit("--live needs --repo owner/name")
-        from berth.execute import ExecutionState
         from berth.execute import execute as do_execute
         from berth.github import GitHubClient, open_proposal
         client = GitHubClient(token)
         target = decl.repo_target(*args.repo.split("/", 1))
-        exec_state = ExecutionState()
 
         def deliver(proposal, policy):
             from berth.execute import AutonomyPolicy
-            return do_execute(client, target, proposal,
-                              policy or AutonomyPolicy(), exec_state,
-                              open_proposal_fn=open_proposal)
+            rec = do_execute(client, target, proposal,
+                             policy or AutonomyPolicy(), exec_state,
+                             open_proposal_fn=open_proposal)
+            # Saved at once. A pass that fails later must not forget a move
+            # that already happened.
+            if args.state:
+                _save_moves(args.state, exec_state)
+            return rec
 
     result = run(decl.classes, resolve, detect, state=ags,
                  shadow=not args.live, deliver=deliver,
@@ -335,8 +359,97 @@ def cmd_pilot(args):
             "model_versions": ws.model_versions,
             "stack_versions": ws.stack_versions,
             "prices": ws.prices,
-            "corpus_cells": sorted(ws.corpus_cells)}, indent=2))
+            "corpus_cells": sorted(ws.corpus_cells),
+            "moves": exec_state.to_json()}, indent=2))
     return 0
+
+
+def _save_moves(path, exec_state):
+    """Update only the move history in a state file."""
+    import json as _json
+    from pathlib import Path
+    p = Path(path)
+    saved = _json.loads(p.read_text()) if p.exists() else {}
+    saved["moves"] = exec_state.to_json()
+    p.write_text(_json.dumps(saved, indent=2))
+
+
+def cmd_quality(args):
+    """Compare answers before a move, or review a move that was made.
+
+    `before` writes the evidence `pilot --quality` reads. `after` decides
+    whether the last move stays, and with --live puts it back if it does not.
+    Exit 0 means the answers hold, 1 that they do not or nobody can tell.
+    """
+    import os
+    from pathlib import Path
+
+    from berth.declaration import DeclarationError, load_yaml
+    from berth.execute import AutonomyPolicy, ExecutionState, Refused, should_roll_back, undo
+    from berth.quality import QualityError, Verdict, compare, read_results, save
+
+    path = Path(args.classes)
+    if not path.exists():
+        raise SystemExit(f"no declaration at {path}")
+    try:
+        decl = load_yaml(path.read_text(), repo=args.repo or "")
+        watched = next((c for c in decl.classes
+                        if c.workload_class == args.workload_class), None)
+        if watched is None:
+            raise SystemExit(f"{path} declares no class {args.workload_class!r}")
+        policy = decl.autonomy.get(args.workload_class, AutonomyPolicy())
+        before = read_results(args.old_results)
+        after = read_results(args.new_results)
+        common = dict(workload_class=args.workload_class,
+                      known_wrong=args.known_wrong, missed=args.missed)
+
+        if args.when == "before":
+            if not args.to:
+                raise SystemExit("before needs --to, the placement being tried")
+            ev = compare(before, after, paired=True, to_placement=args.to,
+                         from_placement=watched.current_silicon, **common)
+            verdict, why = ev.verdict(policy.quality)
+            print(f"{verdict.value.upper()}: {why}.")
+            if args.out:
+                save(ev, args.out)
+                print(f"Wrote {args.out}")
+            return 0 if verdict == Verdict.HOLDS else 1
+
+        if not args.state or not Path(args.state).exists():
+            raise SystemExit("after needs --state, the file pilot --live wrote")
+        import json as _json
+        state = ExecutionState.from_json(
+            _json.loads(Path(args.state).read_text()).get("moves", []))
+        move = state.last_move(args.workload_class)
+        if move is None or move.rolled_back:
+            raise SystemExit(f"{args.workload_class} has no move to review")
+        ev = compare(before, after, paired=False,
+                     from_placement=move.from_placement,
+                     to_placement=move.to_placement, **common)
+        print(ev.verdict(policy.quality)[1] + ".")
+        back, reason = should_roll_back(
+            policy, args.breaches, args.cost or 0.0, move.expected_cost,
+            quality=ev, closing=args.closing)
+        if not back:
+            print("KEEP" if args.closing else "KEEP FOR NOW, the trial is still open")
+            return 0
+        print(f"UNDO: {reason}.")
+        if not args.live:
+            print("Nothing was changed. Add --live to put it back.")
+            return 1
+        token = os.environ.get("GITHUB_TOKEN")
+        if not token or not args.repo or "/" not in args.repo:
+            raise SystemExit("--live needs GITHUB_TOKEN and --repo owner/name")
+        from berth.github import GitHubClient, open_proposal
+        merged, pr = undo(GitHubClient(token),
+                          decl.repo_target(*args.repo.split("/", 1)), watched,
+                          policy, state, reason.rstrip("."),
+                          open_proposal_fn=open_proposal)
+        _save_moves(args.state, state)
+        print(f"{'Put back' if merged else 'Waiting for someone to merge'}: {pr}")
+        return 1
+    except (QualityError, DeclarationError, Refused) as e:
+        raise SystemExit(str(e)) from None
 
 
 def cmd_versus(args):
@@ -513,7 +626,38 @@ def build_parser():
                          "autonomy policy permits. Needs GITHUB_TOKEN and "
                          "--repo. Default is shadow: decide, record, touch "
                          "nothing.")
+    pi.add_argument("--quality", metavar="DIR",
+                    help="evidence files from `berth quality before`")
     pi.set_defaults(func=cmd_pilot)
+
+    qu = sub.add_parser("quality",
+                        help="check that answers are still right, before or "
+                             "after a move")
+    qu.add_argument("when", choices=("before", "after"))
+    qu.add_argument("--classes", required=True, help="the declaration")
+    qu.add_argument("--class", dest="workload_class", required=True)
+    qu.add_argument("--old-results", required=True,
+                    help='JSON lines of {"id", "ok"} from where it runs now')
+    qu.add_argument("--new-results", required=True,
+                    help="the same from the new placement")
+    qu.add_argument("--known-wrong", type=int, default=0,
+                    help="how many known-wrong answers your check was tried on")
+    qu.add_argument("--missed", type=int, default=0,
+                    help="how many of those it passed")
+    qu.add_argument("--to", help="before: the placement being tried")
+    qu.add_argument("--out", help="before: where to write the evidence")
+    qu.add_argument("--state", help="after: the state file pilot --live wrote")
+    qu.add_argument("--breaches", type=int, default=0,
+                    help="after: periods in a row that missed the latency bound")
+    qu.add_argument("--cost", type=float,
+                    help="after: observed cost per million served tokens")
+    qu.add_argument("--closing", action="store_true",
+                    help="after: the trial is over, so anything not shown to "
+                         "hold goes back")
+    qu.add_argument("--repo", help="owner/name, required with --live")
+    qu.add_argument("--live", action="store_true",
+                    help="after: put the move back. Default is to say so only")
+    qu.set_defaults(func=cmd_quality)
 
     ho = sub.add_parser("holdout",
                         help="check a holdout assignment before opening a period")

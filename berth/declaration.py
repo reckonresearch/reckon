@@ -43,6 +43,7 @@ from dataclasses import dataclass as _dc
 from berth.agent import WatchedClass
 from berth.execute import Autonomy, AutonomyPolicy
 from berth.github import RepoTarget
+from berth.quality import QualityError, QualityRule
 
 CONFIG_PATH = ".berth/classes.yaml"
 
@@ -238,7 +239,21 @@ def parse(raw: dict, repo: str = "") -> Declaration:
                 f"silicon without a reason. A spec-sheet prior has been "
                 f"observed above 40 percent error, so this needs saying out "
                 f"loud.")
+        if blk.get("allow_unchecked_quality") and not blk.get("reason"):
+            raise DeclarationError(
+                f"class {c['name']!r} allows moving without checking the "
+                f"answers and gives no reason. Cost and latency cannot show "
+                f"that answers got worse, so this needs saying out loud.")
+        try:
+            rule = QualityRule(
+                max_drop=float(blk.get("quality_max_drop", 0.02)),
+                max_missed=float(blk.get("quality_max_missed", 0.10)),
+                max_age_days=int(blk.get("quality_max_age_days", 30)))
+        except QualityError as e:
+            raise DeclarationError(f"class {c['name']!r}: {e}") from None
         auto[c["name"]] = AutonomyPolicy(
+            quality=rule,
+            allow_unchecked_quality=bool(blk.get("allow_unchecked_quality", False)),
             level=Autonomy(lvl),
             max_moves_per_pass=int(blk.get("max_moves_per_pass", 1)),
             min_hours_between_moves=int(blk.get("min_hours_between_moves", 168)),

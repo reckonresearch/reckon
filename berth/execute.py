@@ -22,7 +22,7 @@ under these conditions", which is the decision a human is actually good at.
     execute    execute whenever the hurdle is cleared
     frozen     do nothing, not even propose
 
-**Six guardrails, all of which can stop an execution:**
+**Eight guardrails, all of which can stop an execution:**
 
 Blast radius, so a bad estimate cannot move a whole fleet in one pass.
 Rate limit, so a class cannot oscillate.
@@ -31,8 +31,12 @@ A minimum margin above the hurdle, higher than the proposal threshold,
 because the bar for acting unattended should be higher than for asking.
 Measurement basis, so an unmeasured placement is never executed unattended
 regardless of how good it looks.
-And automatic rollback, which is the one that matters most: a move that
-degrades the service level reverts itself without waiting for anyone.
+Answer quality, so a cheaper placement that gives worse answers is not moved
+to unattended. Missing evidence stops a move the same way bad evidence does.
+Memory, so a move that was undone is not made again until a person decides.
+And rollback, which is the one that matters most: a move that degrades the
+service level, the cost or the answers is undone by `undo` without waiting for
+a window or an approval, wherever the policy allowed the move itself.
 
 **The kill switch is deleting a file.** Remove `.berth/classes.yaml` and
 nothing runs. That is deliberate: an autonomy system whose off switch requires
@@ -41,9 +45,11 @@ contacting the vendor is not one anyone should install.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+
+from .quality import QualityEvidence, QualityRule, Verdict
 
 
 class Autonomy(StrEnum):
@@ -97,6 +103,12 @@ class AutonomyPolicy:
     # could do.
     allow_unmeasured: bool = False
 
+    # What counts as the answers still being right, and whether a move may go
+    # ahead without that being shown. On by default, for the same reason an
+    # unmeasured placement is refused: cost and latency cannot see it.
+    quality: QualityRule = QualityRule()
+    allow_unchecked_quality: bool = False
+
     # Hours of the week when execution is permitted, as (weekday, start, end)
     # with Monday as 0. Empty means any time, which is only reachable at level
     # EXECUTE.
@@ -121,6 +133,7 @@ class ExecutionRecord:
     executed: bool
     reason: str
     pull_request: str | None = None
+    expected_cost: float = 0.0       # per Mtok, what the move was meant to cost
     rolled_back: bool = False
     rollback_reason: str = ""
 
@@ -135,6 +148,21 @@ class ExecutionState:
         moves = [r for r in self.records
                  if r.workload_class == workload_class and r.executed]
         return moves[-1] if moves else None
+
+    def undone(self, workload_class: str, to_placement: str):
+        """The record of this same move having been undone, if there is one."""
+        for r in reversed(self.records):
+            if (r.workload_class == workload_class
+                    and r.to_placement == to_placement and r.executed):
+                return r if r.rolled_back else None
+        return None
+
+    def to_json(self) -> list[dict]:
+        return [asdict(r) for r in self.records]
+
+    @classmethod
+    def from_json(cls, rows) -> ExecutionState:
+        return cls([ExecutionRecord(**r) for r in rows])
 
     def moves_this_pass(self, since: datetime) -> int:
         return sum(1 for r in self.records
@@ -175,6 +203,25 @@ def may_execute(decision, policy: AutonomyPolicy, state: ExecutionState,
                        "this model. A spec-sheet prior has been observed above "
                        "40 percent error, so it is proposed rather than "
                        "executed")
+
+    if not policy.allow_unchecked_quality:
+        q = decision.quality
+        if q is None:
+            return False, ("nothing shows the answers are still right on the "
+                           "recommended placement, so it is proposed rather "
+                           "than executed")
+        if ((q.workload_class, q.from_placement, q.to_placement)
+                != (workload_class, decision.incumbent, decision.recommended)):
+            return False, ("the quality evidence is about a different move")
+        verdict, why = q.verdict(policy.quality, now)
+        if verdict != Verdict.HOLDS:
+            return False, f"answer quality is {verdict.value}: {why}"
+
+    undone = state.undone(workload_class, decision.recommended)
+    if undone:
+        return False, (f"this move was made and undone on "
+                       f"{undone.at_utc[:10]}: {undone.rollback_reason}. "
+                       f"Making it again is a person's decision")
 
     today = now.strftime("%Y-%m-%d")
     if today in policy.blackout_dates:
@@ -225,14 +272,21 @@ def _in_window(now: datetime, windows) -> bool:
 
 def should_roll_back(policy: AutonomyPolicy, breaches: int,
                      observed_cost: float, expected_cost: float,
-                     tolerance: float = 0.15) -> tuple[bool, str]:
+                     tolerance: float = 0.15,
+                     quality: QualityEvidence | None = None,
+                     closing: bool = False,
+                     now: datetime | None = None) -> tuple[bool, str]:
     """Whether an executed move must be reverted.
 
-    Two triggers, and the first outranks everything. A move that breaches the
+    Three triggers, and the first outranks everything. A move that breaches the
     service level reverts regardless of what it saved, because a placement
     that misses the bound is not a cheap placement, it is not a placement.
 
-    The second is a cost estimate that did not survive contact. If the
+    The second is the answers. Worse answers revert at once. When the trial
+    period is closing, answers not shown to hold revert too, because the burden
+    of proof sits on the move and an open question is not a pass.
+
+    The third is a cost estimate that did not survive contact. If the
     observed cost exceeds the estimate by more than the tolerance, the model
     was wrong about this cell and acting on it further would compound the
     error.
@@ -241,6 +295,15 @@ def should_roll_back(policy: AutonomyPolicy, breaches: int,
         return True, (f"the service level was breached in {breaches} "
                       f"consecutive period(s). A placement that misses its "
                       f"bound reverts regardless of what it saved")
+
+    if quality is not None or (closing and not policy.allow_unchecked_quality):
+        verdict, why = (quality.verdict(policy.quality, now) if quality else
+                        (Verdict.UNPROVEN, "no live answers were graded"))
+        if verdict == Verdict.WORSE:
+            return True, f"the answers got worse. {why}"
+        if closing and verdict != Verdict.HOLDS:
+            return True, (f"the trial ended without showing the answers hold. "
+                          f"{why}")
 
     if expected_cost > 0 and observed_cost > expected_cost * (1 + tolerance):
         over = observed_cost / expected_cost - 1
@@ -282,12 +345,58 @@ def execute(client, repo, proposal, policy: AutonomyPolicy,
 
     if not permitted:
         rec = ExecutionRecord(cls, d.incumbent, d.recommended, stamp,
-                              False, reason, pr)
+                              False, reason, pr, d.recommended_cost)
         state.records.append(rec)
         return rec
 
     client.merge_proposal(repo, result, policy_reason=reason)
     rec = ExecutionRecord(cls, d.incumbent, d.recommended, stamp,
-                          True, reason, pr)
+                          True, reason, pr, d.recommended_cost)
     state.records.append(rec)
     return rec
+
+
+def undo(client, repo, watched, policy: AutonomyPolicy,
+         state: ExecutionState, reason: str, *, open_proposal_fn, now=None):
+    """Put the last executed move back, through the same reviewable path.
+
+    Merged where the policy allowed the move: whoever let pilot move a class
+    unattended also let it move the class back, and a guardrail that delayed
+    the way out would keep production on the placement that failed. So
+    windows, blackout dates and the rate limit do not apply here.
+
+    Where the policy no longer allows moves, the pull request is opened and a
+    person merges it. The move is marked undone only once it is.
+    """
+    from .agent import Decision, Proposal, Trigger, default_diff
+
+    now = now or datetime.now(UTC)
+    rec = state.last_move(watched.workload_class)
+    if rec is None or rec.rolled_back:
+        raise Refused(f"{watched.workload_class} has no move to undo")
+    if policy.level == Autonomy.FROZEN:
+        raise Refused(f"{watched.workload_class} is frozen, so nothing is "
+                      f"opened. The reason to undo it was: {reason}")
+    if not reason:
+        raise Refused("an undo needs a reason, because it blocks the same "
+                      "move from being made again")
+
+    # Costs are not restated: this is not a claim that the old place is cheaper.
+    back = Decision(recommended=rec.from_placement, incumbent=rec.to_placement,
+                    recommended_cost=0.0, incumbent_cost=0.0,
+                    confidence_band=0.0, measured_cells=0, prior_cells=0,
+                    feasible=True)
+    result = open_proposal_fn(client, repo, Proposal(
+        watched=watched, trigger=Trigger.ROLLBACK, decision=back,
+        config_diff=default_diff(watched, back),
+        title=(f"placement: undo {watched.workload_class}, back to "
+               f"{rec.from_placement} from {rec.to_placement}"),
+        body=(f"This puts back the move made on {rec.at_utc[:10]}.\n\n"
+              f"**Why:** {reason}.\n\nThe move was: {rec.pull_request}")),
+        branch_prefix=f"berth/undo-{now.strftime('%Y%m%d%H%M%S')}")
+    pr = result.get("html_url") or str(result.get("number", ""))
+    if policy.level == Autonomy.PROPOSE:
+        return False, pr
+    client.merge_proposal(repo, result, policy_reason=f"Undo. {reason}")
+    rec.rolled_back, rec.rollback_reason = True, reason
+    return True, pr

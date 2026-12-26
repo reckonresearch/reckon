@@ -16,16 +16,22 @@ from berth.execute import (
     may_execute,
     should_roll_back,
 )
+from berth.quality import QualityEvidence
 
 NOW = datetime(2026, 8, 12, 14, 0, tzinfo=UTC)   # a Wednesday
 
 
-def _d(margin=0.31, band=0.106, measured=2, switching=0.03):
+HOLDS = QualityEvidence("v", "h100-pcie", "mi300x", "2026-08-10T00:00:00Z",
+                        True, 950, 1000, 950, 1000, 10, 10, 40, 0)
+
+
+def _d(margin=0.31, band=0.106, measured=2, switching=0.03, quality=HOLDS):
     """A decision with a given margin over a $1.00 incumbent."""
     return Decision(recommended="mi300x", incumbent="h100-pcie",
                     recommended_cost=1.0 - margin, incumbent_cost=1.0,
                     confidence_band=band, measured_cells=measured,
-                    prior_cells=0, feasible=True, switching_cost=switching)
+                    prior_cells=0, feasible=True, switching_cost=switching,
+                    quality=quality)
 
 
 def _p(**kw):
